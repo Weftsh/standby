@@ -1,0 +1,53 @@
+standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
+dev queue: id=dev api_key=sk-standby-dev (milestone-1 stub auth)
+== health ==
+{"ok": true}
+== 1. non-streaming chat completion, no provider yet: bounded hold -> 429 ==
+HTTP/1.1 429 Too Many Requests
+Content-Type: application/json
+Retry-After: 9
+Content-Length: 137
+Connection: close
+
+{"error": {"message": "job 1 is still queued; retry with the same Idempotency-Key to reattach", "type": "rate_limit_error", "job_id": 1}}
+== 2. stub provider pulls the queued job and streams it ==
+heartbeat -> 200
+pulled job 1 model=deepseek-flash queue=dev
+  chunk 'The queue ' -> gateway counted_total=2
+  chunk 'wait is over: ' -> gateway counted_total=5
+  chunk 'generation complete.' -> gateway counted_total=7
+  complete (reported_tokens=999999) -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
+stub provider finished: 1 job(s)
+== 3. retry with the same Idempotency-Key: reattaches, completes ==
+{"id": "chatcmpl-1", "object": "chat.completion", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "message": {"role": "assistant", "content": "The queue wait is over: generation complete."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 2, "completion_tokens": 7, "total_tokens": 9}}
+== 4. async job: submit (202), provider runs, poll to completion ==
+{"id": 2, "object": "job", "status": "queued", "model": "glm-5.3", "queue": "dev", "gateway_tokens": 0, "reported_tokens": 0, "value_cents": 0, "result": null}
+heartbeat -> 200
+pulled job 2 model=glm-5.3 queue=dev
+  chunk 'The queue ' -> gateway counted_total=2
+  chunk 'wait is over: ' -> gateway counted_total=5
+  chunk 'generation complete.' -> gateway counted_total=7
+  complete (reported_tokens=999999) -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
+stub provider finished: 1 job(s)
+{"id": 2, "object": "job", "status": "completed", "model": "glm-5.3", "queue": "dev", "gateway_tokens": 7, "reported_tokens": 999999, "value_cents": 0, "result": "The queue wait is over: generation complete."}
+== 5. streaming completion, provider serving concurrently ==
+heartbeat -> 200
+pulled job 3 model=deepseek-flash queue=dev
+  chunk 'The queue ' -> gateway counted_total=2
+  chunk 'wait is over: ' -> gateway counted_total=5
+  chunk 'generation complete.' -> gateway counted_total=7
+  complete (reported_tokens=999999) -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
+stub provider finished: 1 job(s)
+: standby queue keepalive
+
+data: {"id": "chatcmpl-stream", "object": "chat.completion.chunk", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-stream", "object": "chat.completion.chunk", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "delta": {"content": "The queue wait is over: generation complete."}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-stream", "object": "chat.completion.chunk", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+
+data: [DONE]
+== 6. queue status + metrics ==
+{"queue": "dev", "score": 99.999895, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 3}
+{"tick": 0, "queues": 1, "jobs": 3, "ledger_entries": 3, "providers": 1, "worst_cost_fraction": 9.527737677871727e-8}
+== smoke done: ALL ASSERTIONS PASSED ==
