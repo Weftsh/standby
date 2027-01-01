@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Milestone-1 smoke test: submit -> queue -> pull -> stream -> ledger.
+# Standby smoke test (milestones 1+2): provision -> queue -> pull ->
+# stream -> ledger, then kill -9 and prove restart recovery.
 # This is a deterministic CHECK, not a demo: every step asserts its
 # expected evidence and the script exits non-zero on the first mismatch.
-# (Hardened after the first run: a bare `wait` blocked on the server
-# process itself, the EXIT trap's kill was not found in the restricted
-# shell, and a process-substitution tee lost the final section of the
-# log. All three failure modes are designed out below and the asserts
-# would have caught the run's claims being wrong.)
+# (Hardened in milestone 1: a bare `wait` blocked on the server process
+# itself, the EXIT trap's kill was not found in the restricted shell,
+# and a process-substitution tee lost the final section of the log.
+# All three failure modes are designed out below.)
 set -u
 cd "$(dirname "$0")/.."
 LOG=tools/smoke-evidence.log
@@ -20,30 +20,79 @@ assert_contains() { # haystack needle label
     *) fail "$3: expected to find [$2] in: $1" ;;
   esac
 }
+expect_code() { # expected actual label
+  [ "$1" = "$2" ] || fail "$3: expected HTTP $1, got $2"
+}
+http_code() { curl -s -o /dev/null -w "%{http_code}" "$@"; }
+json_field() { python3 -c "import sys,json;print(json.load(sys.stdin)$1)"; }
 
 PORT=8795
 BASE=http://127.0.0.1:$PORT
-KEY="Authorization: Bearer sk-standby-dev"
+DATA="$PWD/tools/.smoke-data"
+ADMIN="Authorization: Bearer smoke-admin-token"
+SERVER_PID=""
 
-STANDBY_PORT=$PORT STANDBY_HOLD_SECS=3 STANDBY_KEEPALIVE_SECS=1 \
-  STANDBY_TICK_SECS=3600 ./standby_gateway >>"$LOG" 2>&1 &
-SERVER_PID=$!
+start_server() { # [snapshot_every]
+  local snap="$1"
+  if [ -n "$snap" ]; then
+    STANDBY_PORT=$PORT STANDBY_HOLD_SECS=3 STANDBY_KEEPALIVE_SECS=1 \
+      STANDBY_TICK_SECS=3600 STANDBY_DATA_DIR="$DATA" \
+      STANDBY_ADMIN_TOKEN=smoke-admin-token STANDBY_SNAPSHOT_EVERY="$snap" \
+      ./standby_gateway >>"$LOG" 2>&1 &
+  else
+    STANDBY_PORT=$PORT STANDBY_HOLD_SECS=3 STANDBY_KEEPALIVE_SECS=1 \
+      STANDBY_TICK_SECS=3600 STANDBY_DATA_DIR="$DATA" \
+      STANDBY_ADMIN_TOKEN=smoke-admin-token \
+      ./standby_gateway >>"$LOG" 2>&1 &
+  fi
+  SERVER_PID=$!
+  local ready=""
+  for i in $(seq 1 50); do
+    if curl -s --max-time 2 "$BASE/health" >/dev/null 2>&1; then ready=1; break; fi
+    sleep 0.2
+  done
+  [ -n "$ready" ] || fail "server did not come up on $BASE"
+}
+kill_server() { # hard kill: recovery must not depend on graceful shutdown
+  /bin/kill -9 "$SERVER_PID" 2>/dev/null || kill -9 "$SERVER_PID" 2>/dev/null || true
+  wait "$SERVER_PID" 2>/dev/null || true
+  sleep 0.3
+}
 cleanup() {
-  kill "$SERVER_PID" 2>/dev/null || /bin/kill "$SERVER_PID" 2>/dev/null || true
+  [ -n "$SERVER_PID" ] && { kill "$SERVER_PID" 2>/dev/null || /bin/kill "$SERVER_PID" 2>/dev/null || true; }
 }
 trap cleanup EXIT
 
-READY=""
-for i in $(seq 1 50); do
-  if curl -s --max-time 2 "$BASE/health" >/dev/null 2>&1; then READY=1; break; fi
-  sleep 0.2
-done
-[ -n "$READY" ] || fail "server did not come up on $BASE"
+rm -rf "$DATA"
+start_server ""
 say "== health =="
 OUT=$(curl -s "$BASE/health"); say "$OUT"
 assert_contains "$OUT" '"ok": true' "health"
 
-say "== 1. non-streaming chat completion, no provider yet: bounded hold -> 429 =="
+say "== 1. auth: no key, bad key, and admin guard rails =="
+CODE=$(http_code -X POST "$BASE/v1/jobs" -H "Content-Type: application/json" -d '{"model": "deepseek-flash", "prompt": "x"}')
+expect_code 401 "$CODE" "no API key"
+CODE=$(http_code -X POST "$BASE/v1/jobs" -H "Authorization: Bearer sk-standby-bogus" -H "Content-Type: application/json" -d '{"model": "deepseek-flash", "prompt": "x"}')
+expect_code 401 "$CODE" "bad API key"
+CODE=$(http_code -X POST "$BASE/admin/queues" -H "Content-Type: application/json" -d '{"id": "smoke"}')
+expect_code 401 "$CODE" "admin without token"
+CODE=$(http_code -X POST "$BASE/admin/queues" -H "Authorization: Bearer wrong-token" -H "Content-Type: application/json" -d '{"id": "smoke"}')
+expect_code 401 "$CODE" "admin with wrong token"
+CODE=$(http_code -X POST "$BASE/v1/jobs" -H "Authorization: Bearer smoke-admin-token" -H "Content-Type: application/json" -d '{"model": "deepseek-flash", "prompt": "x"}')
+expect_code 401 "$CODE" "admin token is not a queue key"
+
+say "== 2. provisioning: keys are generated, shown once, per queue =="
+APIKEY=$(curl -s -X POST "$BASE/admin/queues" -H "$ADMIN" -H "Content-Type: application/json" -d '{"id": "smoke"}' | json_field "['api_key']")
+[ -n "$APIKEY" ] || fail "provisioning smoke queue returned no api_key"
+case "$APIKEY" in sk-standby-*) ;; *) fail "api_key has unexpected shape: $APIKEY" ;; esac
+say "provisioned queue smoke (key shown once, hash-only at rest)"
+KEY2=$(curl -s -X POST "$BASE/admin/queues" -H "$ADMIN" -H "Content-Type: application/json" -d '{"id": "other"}' | json_field "['api_key']")
+[ -n "$KEY2" ] && [ "$KEY2" != "$APIKEY" ] || fail "provisioning other queue failed or reused a key"
+KEY="Authorization: Bearer $APIKEY"
+CODE=$(http_code -X POST "$BASE/admin/queues" -H "$ADMIN" -H "Content-Type: application/json" -d '{"id": "smoke"}')
+expect_code 409 "$CODE" "duplicate queue id rejected"
+
+say "== 3. non-streaming chat completion, no provider yet: bounded hold -> 429 =="
 OUT=$(curl -s -i -X POST "$BASE/v1/chat/completions" -H "$KEY" \
   -H "Idempotency-Key: smoke-ns-1" -H "Content-Type: application/json" \
   -d '{"model": "deepseek-flash", "messages": [{"role": "user", "content": "say hi"}], "stream": false}')
@@ -52,14 +101,14 @@ assert_contains "$OUT" "429 Too Many Requests" "bounded hold status"
 assert_contains "$OUT" "Retry-After:" "bounded hold header"
 assert_contains "$OUT" '"job_id": 1' "bounded hold body"
 
-say "== 2. stub provider pulls the queued job and streams it =="
+say "== 4. stub provider pulls the queued job and streams it =="
 OUT=$(python3 tools/stub_provider.py "$BASE" 1) || fail "stub provider run 1"
 say "$OUT"
 assert_contains "$OUT" "pulled job 1" "provider pull"
 assert_contains "$OUT" "counted_total=7" "gateway-side counting"
 assert_contains "$OUT" "'gateway_tokens': 7" "completion metering"
 
-say "== 3. retry with the same Idempotency-Key: reattaches, completes =="
+say "== 5. retry with the same Idempotency-Key: reattaches, completes =="
 OUT=$(curl -s -X POST "$BASE/v1/chat/completions" -H "$KEY" \
   -H "Idempotency-Key: smoke-ns-1" -H "Content-Type: application/json" \
   -d '{"model": "deepseek-flash", "messages": [{"role": "user", "content": "say hi"}], "stream": false}')
@@ -68,10 +117,10 @@ assert_contains "$OUT" '"id": "chatcmpl-1"' "reattach lands on job 1"
 assert_contains "$OUT" "The queue wait is over: generation complete." "reattached result"
 assert_contains "$OUT" '"completion_tokens": 7' "reattached usage"
 
-say "== 4. async job: submit (202), provider runs, poll to completion =="
+say "== 6. async job: submit (202), provider runs, poll to completion =="
 JOB=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" \
   -d '{"model": "glm-5.3", "prompt": "async hello", "max_tokens": 64}' \
-  | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+  | json_field "['id']")
 [ "$JOB" = "2" ] || fail "async submit: expected job 2, got $JOB"
 OUT=$(curl -s "$BASE/v1/jobs/$JOB" -H "$KEY"); say "$OUT"
 assert_contains "$OUT" '"status": "queued"' "async job starts queued"
@@ -82,7 +131,7 @@ assert_contains "$OUT" '"status": "completed"' "async job completes"
 assert_contains "$OUT" '"gateway_tokens": 7' "ledger uses gateway count"
 assert_contains "$OUT" '"reported_tokens": 999999' "provider claim kept as fraud signal only"
 
-say "== 5. streaming completion, provider serving concurrently =="
+say "== 7. streaming completion, provider serving concurrently =="
 python3 tools/stub_provider.py "$BASE" 1 >>"$LOG" 2>&1 &
 PROVIDER_PID=$!
 OUT=$(curl -s -N --max-time 30 -X POST "$BASE/v1/chat/completions" -H "$KEY" \
@@ -93,12 +142,93 @@ assert_contains "$OUT" ": standby queue keepalive" "SSE keepalive while queued"
 assert_contains "$OUT" "data: [DONE]" "SSE stream terminates"
 wait "$PROVIDER_PID" || fail "stub provider run 3"
 
-say "== 6. queue status + metrics =="
+say "== 8. cross-queue isolation + revocation =="
+CODE=$(http_code "$BASE/v1/jobs/2" -H "Authorization: Bearer $KEY2")
+expect_code 404 "$CODE" "queue B's key cannot read queue A's job"
+OUT=$(curl -s -X POST "$BASE/admin/queues/other/revoke" -H "$ADMIN"); say "$OUT"
+assert_contains "$OUT" '"ok": true' "revoke response"
+CODE=$(http_code "$BASE/v1/queue/status" -H "Authorization: Bearer $KEY2")
+expect_code 401 "$CODE" "revoked key rejected"
+
+say "== 9. queue status + metrics (pre-kill snapshot of truth) =="
 OUT=$(curl -s "$BASE/v1/queue/status" -H "$KEY"); say "$OUT"
 assert_contains "$OUT" '"jobs_done": 3' "queue jobs_done"
+SERVED_CENTS=$(echo "$OUT" | json_field "['served_cents']")
 OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
 assert_contains "$OUT" '"jobs": 3' "metrics jobs"
 assert_contains "$OUT" '"ledger_entries": 3' "metrics ledger"
 assert_contains "$OUT" '"providers": 1' "metrics providers (one stub, heartbeats upsert)"
+
+say "== 10. leave one job queued and one in-flight, then kill -9 =="
+JOB4=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" \
+  -d '{"model": "deepseek-flash", "prompt": "queued across the crash", "max_tokens": 64}' | json_field "['id']")
+JOB5=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" \
+  -d '{"model": "deepseek-flash", "prompt": "in flight across the crash", "max_tokens": 64}' | json_field "['id']")
+[ "$JOB4" = "4" ] && [ "$JOB5" = "5" ] || fail "expected jobs 4 and 5, got $JOB4 and $JOB5"
+PULLED=$(curl -s -X POST "$BASE/internal/pull" -H "Content-Type: application/json" \
+  -d '{"provider_id": "smoke-manual", "models": ["deepseek-flash", "glm-5.3", "kimi-pro"]}' | json_field "['job_id']")
+{ [ "$PULLED" = "4" ] || [ "$PULLED" = "5" ]; } || fail "manual pull leased an unexpected job: $PULLED"
+OUT=$(curl -s "$BASE/v1/jobs/$PULLED" -H "$KEY"); say "$OUT"
+assert_contains "$OUT" '"status": "running"' "pulled job is running pre-kill"
+kill_server
+say "server killed (pid was $SERVER_PID)"
+
+say "== 11. restart: state, ledger, keys and revocation all survive =="
+start_server ""
+OUT=$(curl -s "$BASE/v1/queue/status" -H "$KEY"); say "$OUT"
+assert_contains "$OUT" '"jobs_done": 3' "jobs_done survives restart"
+AFTER_CENTS=$(echo "$OUT" | json_field "['served_cents']")
+[ "$AFTER_CENTS" = "$SERVED_CENTS" ] || fail "served_cents changed across restart: $SERVED_CENTS -> $AFTER_CENTS"
+CODE=$(http_code "$BASE/v1/queue/status" -H "Authorization: Bearer $KEY2")
+expect_code 401 "$CODE" "revocation survives restart"
+OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
+assert_contains "$OUT" '"jobs": 5' "all jobs survive restart"
+assert_contains "$OUT" '"ledger_entries": 3' "ledger survives restart"
+OUT=$(curl -s "$BASE/v1/jobs/$JOB4" -H "$KEY"); say "$OUT"
+assert_contains "$OUT" '"status": "queued"' "queued job still queued after restart"
+OUT=$(curl -s "$BASE/v1/jobs/$PULLED" -H "$KEY"); say "$OUT"
+assert_contains "$OUT" '"status": "queued"' "in-flight job requeued after restart (not lost, not stuck running)"
+
+say "== 12. reattach to a pre-crash completed job still answers =="
+OUT=$(curl -s -X POST "$BASE/v1/chat/completions" -H "$KEY" \
+  -H "Idempotency-Key: smoke-ns-1" -H "Content-Type: application/json" \
+  -d '{"model": "deepseek-flash", "messages": [{"role": "user", "content": "say hi"}], "stream": false}')
+say "$OUT"
+assert_contains "$OUT" '"id": "chatcmpl-1"' "reattach after restart lands on job 1"
+assert_contains "$OUT" '"completion_tokens": 7' "completed result survives restart"
+
+say "== 13. the two crash-surviving jobs now complete, charged once each =="
+OUT=$(python3 tools/stub_provider.py "$BASE" 2) || fail "stub provider run 4"
+say "$OUT"
+for J in $JOB4 $JOB5; do
+  OUT=$(curl -s "$BASE/v1/jobs/$J" -H "$KEY"); say "$OUT"
+  assert_contains "$OUT" '"status": "completed"' "job $J completes after restart"
+  assert_contains "$OUT" '"gateway_tokens": 7' "job $J metered once"
+done
+OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
+assert_contains "$OUT" '"ledger_entries": 5' "ledger has exactly one entry per completed job"
+OUT=$(curl -s "$BASE/v1/queue/status" -H "$KEY"); say "$OUT"
+assert_contains "$OUT" '"jobs_done": 5' "jobs_done after recovery completions"
+
+say "== 14. snapshot path: tiny snapshot cadence, kill -9, reboot =="
+kill_server
+start_server 3
+JOB6=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" \
+  -d '{"model": "deepseek-flash", "prompt": "snapshot me", "max_tokens": 64}' | json_field "['id']")
+[ "$JOB6" = "6" ] || fail "expected job 6 after restarts (next_id persisted), got $JOB6"
+OUT=$(python3 tools/stub_provider.py "$BASE" 1) || fail "stub provider run 5"
+say "$OUT"
+[ -f "$DATA/snapshot.txt" ] || fail "snapshot.txt was not written at the tiny cadence"
+say "snapshot.txt present; events.log truncated by the snapshot"
+kill_server
+start_server ""
+OUT=$(curl -s "$BASE/v1/queue/status" -H "$KEY"); say "$OUT"
+assert_contains "$OUT" '"jobs_done": 6' "jobs_done survives snapshot reboot"
+OUT=$(curl -s "$BASE/v1/jobs/$JOB6" -H "$KEY"); say "$OUT"
+assert_contains "$OUT" '"status": "completed"' "job 6 restored from snapshot"
+assert_contains "$OUT" '"gateway_tokens": 7' "job 6 result restored from snapshot"
+OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
+assert_contains "$OUT" '"jobs": 6' "metrics jobs after snapshot reboot"
+assert_contains "$OUT" '"ledger_entries": 6' "metrics ledger after snapshot reboot"
 
 say "== smoke done: ALL ASSERTIONS PASSED =="

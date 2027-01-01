@@ -1,8 +1,11 @@
 standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
-dev queue: id=dev api_key=sk-standby-dev (milestone-1 stub auth)
+fresh state in /home/hatch/workspace/standby-repo-git/gateway/tools/.smoke-data (no snapshot or event log found)
 == health ==
 {"ok": true}
-== 1. non-streaming chat completion, no provider yet: bounded hold -> 429 ==
+== 1. auth: no key, bad key, and admin guard rails ==
+== 2. provisioning: keys are generated, shown once, per queue ==
+provisioned queue smoke (key shown once, hash-only at rest)
+== 3. non-streaming chat completion, no provider yet: bounded hold -> 429 ==
 HTTP/1.1 429 Too Many Requests
 Content-Type: application/json
 Retry-After: 9
@@ -10,29 +13,29 @@ Content-Length: 137
 Connection: close
 
 {"error": {"message": "job 1 is still queued; retry with the same Idempotency-Key to reattach", "type": "rate_limit_error", "job_id": 1}}
-== 2. stub provider pulls the queued job and streams it ==
+== 4. stub provider pulls the queued job and streams it ==
 heartbeat -> 200
-pulled job 1 model=deepseek-flash queue=dev
+pulled job 1 model=deepseek-flash queue=smoke
   chunk 'The queue ' -> gateway counted_total=2
   chunk 'wait is over: ' -> gateway counted_total=5
   chunk 'generation complete.' -> gateway counted_total=7
   complete (reported_tokens=999999) -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
 stub provider finished: 1 job(s)
-== 3. retry with the same Idempotency-Key: reattaches, completes ==
+== 5. retry with the same Idempotency-Key: reattaches, completes ==
 {"id": "chatcmpl-1", "object": "chat.completion", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "message": {"role": "assistant", "content": "The queue wait is over: generation complete."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 2, "completion_tokens": 7, "total_tokens": 9}}
-== 4. async job: submit (202), provider runs, poll to completion ==
-{"id": 2, "object": "job", "status": "queued", "model": "glm-5.3", "queue": "dev", "gateway_tokens": 0, "reported_tokens": 0, "value_cents": 0, "result": null}
+== 6. async job: submit (202), provider runs, poll to completion ==
+{"id": 2, "object": "job", "status": "queued", "model": "glm-5.3", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "value_cents": 0, "result": null}
 heartbeat -> 200
-pulled job 2 model=glm-5.3 queue=dev
+pulled job 2 model=glm-5.3 queue=smoke
   chunk 'The queue ' -> gateway counted_total=2
   chunk 'wait is over: ' -> gateway counted_total=5
   chunk 'generation complete.' -> gateway counted_total=7
   complete (reported_tokens=999999) -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
 stub provider finished: 1 job(s)
-{"id": 2, "object": "job", "status": "completed", "model": "glm-5.3", "queue": "dev", "gateway_tokens": 7, "reported_tokens": 999999, "value_cents": 0, "result": "The queue wait is over: generation complete."}
-== 5. streaming completion, provider serving concurrently ==
+{"id": 2, "object": "job", "status": "completed", "model": "glm-5.3", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "value_cents": 0, "result": "The queue wait is over: generation complete."}
+== 7. streaming completion, provider serving concurrently ==
 heartbeat -> 200
-pulled job 3 model=deepseek-flash queue=dev
+pulled job 3 model=deepseek-flash queue=smoke
   chunk 'The queue ' -> gateway counted_total=2
   chunk 'wait is over: ' -> gateway counted_total=5
   chunk 'generation complete.' -> gateway counted_total=7
@@ -47,7 +50,54 @@ data: {"id": "chatcmpl-stream", "object": "chat.completion.chunk", "created": 0,
 data: {"id": "chatcmpl-stream", "object": "chat.completion.chunk", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
 
 data: [DONE]
-== 6. queue status + metrics ==
-{"queue": "dev", "score": 99.999895, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 3}
-{"tick": 0, "queues": 1, "jobs": 3, "ledger_entries": 3, "providers": 1, "worst_cost_fraction": 9.527737677871727e-8}
+== 8. cross-queue isolation + revocation ==
+{"ok": true, "queue": "other"}
+== 9. queue status + metrics (pre-kill snapshot of truth) ==
+{"queue": "smoke", "score": 99.999895, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 3}
+{"tick": 0, "queues": 2, "jobs": 3, "ledger_entries": 3, "providers": 1, "worst_cost_fraction": 9.527737677871727e-8}
+== 10. leave one job queued and one in-flight, then kill -9 ==
+{"id": 4, "object": "job", "status": "running", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "value_cents": 0, "result": null}
+server killed (pid was 5922)
+== 11. restart: state, ledger, keys and revocation all survive ==
+standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
+state restored from /home/hatch/workspace/standby-repo-git/gateway/tools/.smoke-data: 2 queue(s), 5 job(s), 3 ledger entries, next event seq 15
+{"queue": "smoke", "score": 99.999895, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 3}
+{"tick": 0, "queues": 2, "jobs": 5, "ledger_entries": 3, "providers": 0, "worst_cost_fraction": 9.527737677871727e-8}
+{"id": 4, "object": "job", "status": "queued", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "value_cents": 0, "result": null}
+{"id": 4, "object": "job", "status": "queued", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "value_cents": 0, "result": null}
+== 12. reattach to a pre-crash completed job still answers ==
+{"id": "chatcmpl-1", "object": "chat.completion", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "message": {"role": "assistant", "content": "The queue wait is over: generation complete."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 2, "completion_tokens": 7, "total_tokens": 9}}
+== 13. the two crash-surviving jobs now complete, charged once each ==
+heartbeat -> 200
+pulled job 4 model=deepseek-flash queue=smoke
+  chunk 'The queue ' -> gateway counted_total=2
+  chunk 'wait is over: ' -> gateway counted_total=5
+  chunk 'generation complete.' -> gateway counted_total=7
+  complete (reported_tokens=999999) -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
+pulled job 5 model=deepseek-flash queue=smoke
+  chunk 'The queue ' -> gateway counted_total=2
+  chunk 'wait is over: ' -> gateway counted_total=5
+  chunk 'generation complete.' -> gateway counted_total=7
+  complete (reported_tokens=999999) -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
+stub provider finished: 2 job(s)
+{"id": 4, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "value_cents": 0, "result": "The queue wait is over: generation complete."}
+{"id": 5, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "value_cents": 0, "result": "The queue wait is over: generation complete."}
+{"tick": 0, "queues": 2, "jobs": 5, "ledger_entries": 5, "providers": 1, "worst_cost_fraction": 1.429160651680759e-7}
+{"queue": "smoke", "score": 99.99984249999999, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 5}
+== 14. snapshot path: tiny snapshot cadence, kill -9, reboot ==
+standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
+state restored from /home/hatch/workspace/standby-repo-git/gateway/tools/.smoke-data: 2 queue(s), 5 job(s), 5 ledger entries, next event seq 19
+heartbeat -> 200
+pulled job 6 model=deepseek-flash queue=smoke
+  chunk 'The queue ' -> gateway counted_total=2
+  chunk 'wait is over: ' -> gateway counted_total=5
+  chunk 'generation complete.' -> gateway counted_total=7
+  complete (reported_tokens=999999) -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
+stub provider finished: 1 job(s)
+snapshot.txt present; events.log truncated by the snapshot
+standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
+state restored from /home/hatch/workspace/standby-repo-git/gateway/tools/.smoke-data: 2 queue(s), 6 job(s), 6 ledger entries, next event seq 22
+{"queue": "smoke", "score": 99.99981624999998, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 6}
+{"id": 6, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "value_cents": 0, "result": "The queue wait is over: generation complete."}
+{"tick": 0, "queues": 2, "jobs": 6, "ledger_entries": 6, "providers": 1, "worst_cost_fraction": 1.6673540936275522e-7}
 == smoke done: ALL ASSERTIONS PASSED ==

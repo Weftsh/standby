@@ -1,2 +1,4 @@
 # Build artifacts — rebuilt by gateway/check.sh
 gateway/standby_gateway
+gateway/data/
+gateway/tools/.smoke-data/
