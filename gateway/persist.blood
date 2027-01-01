@@ -1,15 +1,17 @@
 namespace standby_gateway
 
-// Persistence for the Standby gateway (milestone 2).
+// Persistence for the Standby gateway (milestones 2 + 2.5).
 //
-// Design: an append-only event log plus periodic full-state snapshots.
-// Every durable mutation appends one tab-separated, backslash-escaped
-// line to <data_dir>/events.log, fsynced before the mutation's response
-// goes out. After `every` events the whole store is written to
-// <data_dir>/snapshot.txt via an atomic rename and the log is truncated;
-// events carry sequence numbers, and replay skips anything at or below
-// the snapshot's seq, so a crash between the snapshot and the truncate
-// is harmless. Boot = load snapshot (if any), replay newer log lines,
+// Design: an append-only event log plus periodic full-state snapshots,
+// with Postgres as the database of record (milestone 2.5; the file
+// backend of milestone 2 is gone — one DB, per Lundin). Every durable
+// mutation inserts one row into standby_events (db/schema.sql) before
+// the mutation's response goes out. After `every` events the whole
+// store is written as one row of standby_snapshots and the events at
+// or below that seq are deleted, in one transaction; events carry
+// sequence numbers, and replay skips anything at or below the
+// snapshot's seq, so a crash between the snapshot and the prune is
+// harmless. Boot = load newest snapshot (if any), replay newer events,
 // then store_recover(): jobs that were RUNNING at kill time return to
 // QUEUED with partial metering discarded — never lost, never
 // double-charged (the ledger entry is written only by the completion
@@ -18,7 +20,9 @@ namespace standby_gateway
 // Chunks are NOT events: a completion event carries the final
 // gateway-counted totals and the accumulated result text.
 //
-// Serialization below is pure and unit-tested; the Fs wrappers are thin.
+// Event bodies keep the tab-separated, backslash-escaped line format;
+// the seq that used to prefix the line is now the row's primary key.
+// Serialization below is pure and unit-tested; the pg layer is thin.
 
 // ---------- escaping & field splitting ----------
 
@@ -198,11 +202,13 @@ pub struct LoadedStore {
     store: Store,
     seq: u64,
     ok: bool, // a snapshot was present and parsed
-    found: bool, // any prior state (snapshot or log) was present
+    found: bool, // any prior state (snapshot or events) was present
+    pg: Pg, // live connection (db_ok says whether it is usable)
+    db_ok: bool, // Postgres was reachable and the store was loaded
 }
 
 pub fn parse_snapshot(text: str) -> LoadedStore {
-    let bad = LoadedStore { store: Store.new(DEFAULT_RATIO), seq: 0, ok: false, found: false }
+    let bad = LoadedStore { store: Store.new(DEFAULT_RATIO), seq: 0, ok: false, found: false, pg: Pg.disconnected(), db_ok: false }
     let lines = split_on(text, 10)
     if lines.len() == 0 || lines[0] != "standby-snapshot\t1" {
         return bad
@@ -292,51 +298,37 @@ pub fn parse_snapshot(text: str) -> LoadedStore {
             s.providers.push(Provider { id: f_str(f, 1), models: f_str(f, 3), last_seen_ns: f_u64(f, 2) })
         }
     }
-    LoadedStore { store: s, seq: seq, ok: true, found: true }
+    LoadedStore { store: s, seq: seq, ok: true, found: true, pg: Pg.disconnected(), db_ok: false }
 }
 
-// ---------- file layer ----------
+// ---------- Postgres layer ----------
+
+// The two statements of db/schema.sql section 1, applied at boot so a
+// fresh empty database works without a separate migration step.
+// schema.sql remains the canonical copy.
+const SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS standby_events (seq bigint PRIMARY KEY, body text NOT NULL); CREATE TABLE IF NOT EXISTS standby_snapshots (seq bigint PRIMARY KEY, state text NOT NULL)"
+
+pub const DEFAULT_DATABASE_URL: str = "postgresql://standby:standby@127.0.0.1:5432/standby"
 
 pub struct Persist {
-    dir: str,
+    pg: Pg, // the process's one Postgres connection
     seq: u64,
     since_snap: u64,
     every: u64, // snapshot cadence in events; 0 disables snapshots
 }
 
-pub fn Persist.new(dir: str, seq: u64, every: u64) -> Persist {
-    Persist { dir: dir.clone(), seq: seq, since_snap: 0, every: every }
-}
-
-fn events_path(p: Persist) -> str {
-    "${p.dir}/events.log"
-}
-
-fn snapshot_path(p: Persist) -> str {
-    "${p.dir}/snapshot.txt"
-}
-
-fn append_line(path: str, line: str) -> bool needs { std.sys.Fs } {
-    let fd = std.sys.Fs.open(path, .Append) ?? return false
-    let ok: bool = try {
-        std.sys.Fs.write_all(fd, line)?
-        std.sys.Fs.sync(fd, .Stable) ?? ()
-        true
-    } catch {
-        _ => false,
-    }
-    std.sys.Fs.close(move fd) ?? ()
-    ok
+pub fn Persist.new(move pg: Pg, seq: u64, every: u64) -> Persist {
+    Persist { pg: pg, seq: seq, since_snap: 0, every: every }
 }
 
 // Record one durable mutation (already applied to `s` in memory).
-// A failed append degrades durability, not correctness of the live
+// A failed insert degrades durability, not correctness of the live
 // store, so it warns loudly and the gateway keeps serving.
-pub fn persist_note(mut p: Persist, s: Store, body: str) needs { std.sys.Fs, std.sys.Stdio } {
+pub fn persist_note(mut p: Persist, s: Store, body: str) needs { Libpq, std.sys.Stdio } {
     p.seq += 1
-    let line = "${p.seq}\t${body}\n"
-    if !append_line(events_path(p), line) {
-        std.sys.Stdio.eprintln("WARN persistence: event ${p.seq} was NOT written (${body})")
+    let lit = pg_literal(p.pg.conn, body)
+    if !pg_exec(p.pg.conn, "INSERT INTO standby_events (seq, body) VALUES (${p.seq}, ${lit})") {
+        std.sys.Stdio.eprintln("WARN persistence: event ${p.seq} was NOT written (${body}): ${pg_error(p.pg.conn)}")
         return
     }
     p.since_snap += 1
@@ -345,31 +337,45 @@ pub fn persist_note(mut p: Persist, s: Store, body: str) needs { std.sys.Fs, std
     }
 }
 
-pub fn persist_snapshot(mut p: Persist, s: Store) needs { std.sys.Fs, std.sys.Stdio } {
-    let text = snapshot_text(s, p.seq)
-    let b = std.bytes.Bytes.with_capacity(text.len())
-    b.push_str(text)
-    try {
-        std.sys.Fs.write_atomic(snapshot_path(p), b.view_of())?
-        std.sys.Fs.write(events_path(p), Vec.new<u8>())?
+pub fn persist_snapshot(mut p: Persist, s: Store) needs { Libpq, std.sys.Stdio } {
+    let lit = pg_literal(p.pg.conn, snapshot_text(s, p.seq))
+    let ok = pg_exec(p.pg.conn, "BEGIN")
+        && pg_exec(p.pg.conn, "INSERT INTO standby_snapshots (seq, state) VALUES (${p.seq}, ${lit}) ON CONFLICT (seq) DO UPDATE SET state = EXCLUDED.state")
+        && pg_exec(p.pg.conn, "DELETE FROM standby_events WHERE seq <= ${p.seq}")
+        && pg_exec(p.pg.conn, "COMMIT")
+    if ok {
         p.since_snap = 0
-    } catch {
-        _ => std.sys.Stdio.eprintln("WARN persistence: snapshot at seq ${p.seq} failed; log kept"),
+    } else {
+        let _ = pg_exec(p.pg.conn, "ROLLBACK")
+        std.sys.Stdio.eprintln("WARN persistence: snapshot at seq ${p.seq} failed; events kept: ${pg_error(p.pg.conn)}")
     }
 }
 
-// Boot: snapshot (if any) + replay of newer events + crash recovery.
-pub fn persist_load(dir: str, fallback_ratio: f64) -> LoadedStore needs { std.sys.Fs } {
-    std.sys.Fs.make_dir_all(dir) ?? ()
-    let snap_p = "${dir}/snapshot.txt"
-    let ev_p = "${dir}/events.log"
+// Boot: connect, ensure schema, load newest snapshot + replay of
+// newer events + crash recovery. db_ok == false means Postgres was
+// unreachable or the load failed; main treats that as fatal (there is
+// no fallback store — Postgres is the database of record).
+pub fn persist_load(url: str, fallback_ratio: f64) -> LoadedStore needs { Libpq, std.sys.Stdio } {
+    let pg = pg_connect(url)
+    if !pg.ok {
+        std.sys.Stdio.eprintln("persistence: cannot connect to Postgres: ${pg.error}")
+        return LoadedStore { store: Store.new(fallback_ratio), seq: 0, ok: false, found: false, pg: pg, db_ok: false }
+    }
+    if !pg_exec(pg.conn, SCHEMA_SQL) {
+        std.sys.Stdio.eprintln("persistence: schema apply failed: ${pg_error(pg.conn)}")
+        return LoadedStore { store: Store.new(fallback_ratio), seq: 0, ok: false, found: false, pg: pg, db_ok: false }
+    }
     let base = Store.new(fallback_ratio)
     let seq: u64 = 0
     let ok = false
     let found = false
-    if std.sys.Fs.exists(snap_p) ?? false {
-        let text = std.sys.Fs.read_text(snap_p) ?? ""
-        let loaded = parse_snapshot(text)
+    let snaps = pg_query(pg.conn, "SELECT seq, state FROM standby_snapshots ORDER BY seq DESC LIMIT 1")
+    if !snaps.ok {
+        std.sys.Stdio.eprintln("persistence: snapshot load failed: ${pg_error(pg.conn)}")
+        return LoadedStore { store: base, seq: 0, ok: false, found: false, pg: pg, db_ok: false }
+    }
+    if snaps.cells.len() >= 2 {
+        let loaded = parse_snapshot(snaps.cells[1])
         if loaded.ok {
             base = loaded.store
             seq = loaded.seq
@@ -377,32 +383,27 @@ pub fn persist_load(dir: str, fallback_ratio: f64) -> LoadedStore needs { std.sy
             found = true
         }
     }
-    if std.sys.Fs.exists(ev_p) ?? false {
-        let text = std.sys.Fs.read_text(ev_p) ?? ""
-        if text.len() > 0 {
-            found = true
-            // A crash can tear the final append: only newline-terminated
-            // lines are replayed; a partial tail line is dropped.
-            let torn = text.byte(text.len() - 1) != 10
-            let lines = split_on(text, 10)
-            let limit = if torn { lines.len() - 1 } else { lines.len() }
-            for li in 0..limit {
-                if lines[li].len() == 0 {
-                    continue
-                }
-                let f = split_on(lines[li], 9)
-                let ev_seq = if f.len() > 0 { std.num.parse_u64(f[0]) ?? 0 } else { 0 }
-                if ev_seq > seq {
-                    let applied = store_apply_event(mut base, lines[li])
-                    if applied > seq {
-                        seq = applied
-                    }
+    let events = pg_query(pg.conn, "SELECT seq, body FROM standby_events WHERE seq > ${seq} ORDER BY seq")
+    if !events.ok {
+        std.sys.Stdio.eprintln("persistence: event load failed: ${pg_error(pg.conn)}")
+        return LoadedStore { store: base, seq: seq, ok: ok, found: found, pg: pg, db_ok: false }
+    }
+    if events.cells.len() > 0 {
+        found = true
+        let i: u64 = 0
+        while i + 1 < events.cells.len() {
+            let ev_seq = std.num.parse_u64(events.cells[i]) ?? 0
+            if ev_seq > seq {
+                let applied = store_apply_event(mut base, "${ev_seq}\t${events.cells[i + 1]}")
+                if applied > seq {
+                    seq = applied
                 }
             }
+            i += 2
         }
     }
     store_recover(mut base)
-    LoadedStore { store: base, seq: seq, ok: ok, found: found }
+    LoadedStore { store: base, seq: seq, ok: ok, found: found, pg: pg, db_ok: true }
 }
 
 // ---------- tests ----------

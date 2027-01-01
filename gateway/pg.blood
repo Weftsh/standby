@@ -1,0 +1,125 @@
+namespace standby_gateway
+
+// Postgres access for the Standby gateway: libpq via Blood's FFI
+// (extern service), linked with -lpq (see package.blood `ffi`).
+// Verified end-to-end by a scratch probe before this file was written:
+// connect, PQexec with tuple results, PQgetvalue string reads, and
+// PQescapeLiteral quoting all work through these declarations.
+//
+// One connection per process (the gateway is a single-threaded async
+// reactor, so one PGconn is never contended). All SQL with values goes
+// through pg_literal (PQescapeLiteral) — nothing is interpolated raw
+// except u64 sequence numbers, which cannot carry injection.
+
+@repr(transparent)
+pub struct PgConn { priv raw: u64 }
+
+@repr(transparent)
+pub struct PgResult { priv raw: u64 }
+
+extern service Libpq {
+    fn connectdb(info: std.ffi.CStr) -> Option<PgConn> = "PQconnectdb"
+    fn status(conn: PgConn) -> i32 = "PQstatus"
+    fn error_message(conn: PgConn) -> std.ffi.CStr = "PQerrorMessage"
+    fn exec(conn: PgConn, query: std.ffi.CStr) -> Option<PgResult> = "PQexec"
+    fn result_status(res: PgResult) -> i32 = "PQresultStatus"
+    fn result_error_message(res: PgResult) -> std.ffi.CStr = "PQresultErrorMessage"
+    fn ntuples(res: PgResult) -> i32 = "PQntuples"
+    fn nfields(res: PgResult) -> i32 = "PQnfields"
+    fn getvalue(res: PgResult, row: i32, col: i32) -> std.ffi.CStr = "PQgetvalue"
+    fn getisnull(res: PgResult, row: i32, col: i32) -> i32 = "PQgetisnull"
+    fn clear(res: PgResult) -> () = "PQclear"
+    fn finish(conn: PgConn) -> () = "PQfinish"
+    fn escape_literal(conn: PgConn, s: [u8]) -> Option<std.ffi.CStr> = "PQescapeLiteral"
+    fn freemem(p: std.ffi.CStr) -> () = "PQfreemem"
+}
+
+// PGRES_COMMAND_OK / PGRES_TUPLES_OK — the two success statuses.
+fn pg_status_ok(status: i32) -> bool {
+    status == 1 || status == 2
+}
+
+pub struct Pg {
+    conn: PgConn,
+    ok: bool, // status(conn) == CONNECTION_OK at connect time
+    error: str, // PQerrorMessage captured when ok == false
+}
+
+pub fn Pg.disconnected() -> Pg {
+    Pg { conn: PgConn { raw: 0 }, ok: false, error: "not connected" }
+}
+
+// Open one connection from a libpq conninfo/URI string.
+pub fn pg_connect(url: str) -> Pg needs { Libpq } {
+    provide { std.mem.Arena } {
+        let info = std.ffi.CStr.from_str(url) ?? return Pg { conn: PgConn { raw: 0 }, ok: false, error: "bad connection string (NUL byte?)" }
+        let conn = Libpq.connectdb(info) ?? return Pg { conn: PgConn { raw: 0 }, ok: false, error: "PQconnectdb returned NULL" }
+        if Libpq.status(conn) != 0 {
+            let msg = Libpq.error_message(conn).to_str() ?? "connection failed"
+            Libpq.finish(conn)
+            return Pg { conn: PgConn { raw: 0 }, ok: false, error: msg }
+        }
+        Pg { conn: conn, ok: true, error: "" }
+    }
+}
+
+pub fn pg_error(c: PgConn) -> str needs { Libpq } {
+    Libpq.error_message(c).to_str() ?? ""
+}
+
+// Run a statement (or several, separated by ';'). True on success.
+pub fn pg_exec(c: PgConn, sql: str) -> bool needs { Libpq } {
+    provide { std.mem.Arena } {
+        let q = std.ffi.CStr.from_str(sql) ?? return false
+        let res = Libpq.exec(c, q) ?? return false
+        let ok = pg_status_ok(Libpq.result_status(res))
+        Libpq.clear(res)
+        ok
+    }
+}
+
+pub struct PgRows {
+    ok: bool,
+    cols: u64,
+    cells: Vec<str>, // row-major; SQL NULL reads as ""
+}
+
+// Run a query and copy every cell out as a Blood string before the
+// result is cleared.
+pub fn pg_query(c: PgConn, sql: str) -> PgRows needs { Libpq } {
+    provide { std.mem.Arena } {
+        let bad = PgRows { ok: false, cols: 0, cells: Vec.new<str>() }
+        let q = std.ffi.CStr.from_str(sql) ?? return bad
+        let res = Libpq.exec(c, q) ?? return bad
+        if !pg_status_ok(Libpq.result_status(res)) {
+            Libpq.clear(res)
+            return bad
+        }
+        let rows = Libpq.ntuples(res)
+        let cols = Libpq.nfields(res)
+        let cells = Vec.new<str>()
+        for r in 0..rows {
+            for col in 0..cols {
+                if Libpq.getisnull(res, r, col) == 1 {
+                    cells.push("".clone())
+                } else {
+                    cells.push(Libpq.getvalue(res, r, col).to_str() ?? "")
+                }
+            }
+        }
+        Libpq.clear(res)
+        PgRows { ok: true, cols: cols.to_u64(), cells: cells }
+    }
+}
+
+// Quote a string as a SQL literal ('...' with '' escaping, E'' when
+// needed) via PQescapeLiteral. The returned literal INCLUDES the
+// surrounding quotes.
+pub fn pg_literal(c: PgConn, s: str) -> str needs { Libpq } {
+    provide { std.mem.Arena } {
+        let lit = Libpq.escape_literal(c, std.bytes.of_str(s).view_of()) ?? return "''"
+        let out = lit.to_str() ?? "''"
+        Libpq.freemem(lit)
+        out.clone()
+    }
+}

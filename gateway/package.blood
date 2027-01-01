@@ -2,4 +2,8 @@ Package {
     name: "standby_gateway"
     version: "0.1.0"
     entry: "standby_gateway.main"
+    ffi: Ffi {
+        symbols: ["PQconnectdb", "PQstatus", "PQerrorMessage", "PQexec", "PQresultStatus", "PQresultErrorMessage", "PQntuples", "PQnfields", "PQgetvalue", "PQgetisnull", "PQclear", "PQfinish", "PQescapeLiteral", "PQfreemem"]
+        common: Link { libs: ["pq"] }
+    }
 }

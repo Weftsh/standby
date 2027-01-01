@@ -24,10 +24,12 @@ namespace standby_gateway
 //   POST /admin/queues/{id}/revoke    revoke a queue's API key
 //   GET  /health
 //
-// Milestone 2: state is durable (persist.blood — event log + snapshots
-// under STANDBY_DATA_DIR, replayed on boot) and client auth is by real
+// Milestone 2: state is durable and client auth is by real
 // provisioned API keys: only the BLAKE2b-512 hash is ever stored, and
 // the admin surface is guarded by STANDBY_ADMIN_TOKEN.
+// Milestone 2.5: Postgres is the database of record (persist.blood —
+// standby_events + standby_snapshots in the database named by
+// STANDBY_DATABASE_URL, replayed on boot).
 
 const LISTENER: u64 = 9223372036854775808
 const TICK_NS: u64 = 1000000000 // 1s reactor tick: keepalives + hold checks
@@ -289,7 +291,7 @@ priv struct Client {
 pub struct Server {
     priv clients: Vec<Client>,
     gw: Store,
-    persist: Persist, // event log + snapshots (persist.blood)
+    persist: Persist, // Postgres event log + snapshots (persist.blood)
     admin_token: str, // "" = admin surface disabled
     hold_ns: u64, // bounded hold for non-streaming (§2.7 mode 2)
     keepalive_ns: u64, // SSE keepalive interval (§2.7 mode 1)
@@ -298,7 +300,7 @@ pub struct Server {
 }
 
 // Record one durable mutation (already applied to the store).
-fn log_event(mut s: Server, body: str) needs { std.sys.Fs, std.sys.Stdio } {
+fn log_event(mut s: Server, body: str) needs { Libpq, std.sys.Stdio } {
     persist_note(mut s.persist, s.gw, body)
 }
 
@@ -502,7 +504,7 @@ fn path_id(req: str, prefix: str) -> u64 {
     std.num.parse_u64(rest[0..digits]) ?? 0
 }
 
-fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Random, Libpq } {
     let req = c.inbox.to_str() ?? ""
 
     if req.starts_with("GET /health") {
@@ -727,7 +729,7 @@ fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd) need
     }
 }
 
-fn on_client(mut s: Server, mut poll: std.sys.Poller, raw: i32, writable: bool, dead: bool, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+fn on_client(mut s: Server, mut poll: std.sys.Poller, raw: i32, writable: bool, dead: bool, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Random, Libpq } {
     let .Some(cl) = take_client(mut s, raw) else { return }
     let Client { raw: client_raw, fd, conn: c } = move cl
     if dead {
@@ -780,7 +782,7 @@ fn on_client(mut s: Server, mut poll: std.sys.Poller, raw: i32, writable: bool, 
 // One reactor tick (1s): advance the controller clock when due, then
 // service held connections — keepalives for streaming holds, completion
 // delivery, and bounded-hold expiry for non-streaming holds (§2.7).
-fn tick(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+fn tick(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, Libpq } {
     if now - s.last_controller_ns >= s.controller_tick_ns {
         store_tick(mut s.gw)
         log_event(mut s, ev_tick_body())
@@ -823,7 +825,7 @@ fn tick(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll,
 
 // ---------- main loop ----------
 
-pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, move gw: Store, move persist: Persist, admin_token: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, move gw: Store, move persist: Persist, admin_token: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random, Libpq } {
     let s = Server {
         clients: Vec.new_linear<Client>(),
         gw: gw,
@@ -884,7 +886,7 @@ pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, move gw: Store, move p
     }
 }
 
-pub fn serve(port: u16, move gw: Store, move persist: Persist, admin_token: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+pub fn serve(port: u16, move gw: Store, move persist: Persist, admin_token: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random, Libpq } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1024, v6_only: .None })?
     let blocked: Option<std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(listener, true)?
@@ -924,27 +926,34 @@ fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
     std.num.parse_u64(v) ?? fallback
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    provide { Libpq } {
     let port = env_u64("STANDBY_PORT", 8795).to_u16()
     let hold_secs = env_u64("STANDBY_HOLD_SECS", 240)
     let keepalive_secs = env_u64("STANDBY_KEEPALIVE_SECS", 12)
     let tick_secs = env_u64("STANDBY_TICK_SECS", 60)
     let ratio_text = std.sys.Env.var("STANDBY_RATIO") ?? ""
     let ratio = if ratio_text.len() > 0 { std.num.parse_f64(ratio_text) ?? DEFAULT_RATIO } else { DEFAULT_RATIO }
-    let raw_dir = std.sys.Env.var("STANDBY_DATA_DIR") ?? ""
-    let data_dir = if raw_dir.len() > 0 { raw_dir } else { "./data".clone() }
+    let raw_url = std.sys.Env.var("STANDBY_DATABASE_URL") ?? ""
+    let db_url = if raw_url.len() > 0 { raw_url } else { DEFAULT_DATABASE_URL.clone() }
     let admin_token = std.sys.Env.var("STANDBY_ADMIN_TOKEN") ?? ""
     let snap_every = env_u64("STANDBY_SNAPSHOT_EVERY", 128)
-    // Durable boot: snapshot + event replay + crash recovery. There is
-    // no seed queue anymore — queues are provisioned via /admin/queues.
-    let loaded = persist_load(data_dir, ratio)
+    // Durable boot: Postgres snapshot + event replay + crash recovery.
+    // Postgres is the only store — if it is unreachable the gateway
+    // refuses to boot rather than serve from a fallback. There is no
+    // seed queue; queues are provisioned via /admin/queues.
+    let loaded = persist_load(db_url, ratio)
+    if !loaded.db_ok {
+        std.sys.Stdio.eprintln("FATAL: Postgres is the database of record and it is not reachable (STANDBY_DATABASE_URL). Run db/setup-local.sh, then retry.")
+        return 1
+    }
     let gw = loaded.store
-    let persist = Persist.new(data_dir, loaded.seq, snap_every)
+    let persist = Persist.new(move loaded.pg, loaded.seq, snap_every)
     std.sys.Stdio.eprintln("standby gateway (Blood, async reactor) listening on 127.0.0.1:${port}")
     if loaded.found {
-        std.sys.Stdio.eprintln("state restored from ${data_dir}: ${gw.queues.len()} queue(s), ${gw.jobs.len()} job(s), ${gw.ledger.len()} ledger entries, next event seq ${loaded.seq}")
+        std.sys.Stdio.eprintln("state restored from Postgres: ${gw.queues.len()} queue(s), ${gw.jobs.len()} job(s), ${gw.ledger.len()} ledger entries, next event seq ${loaded.seq}")
     } else {
-        std.sys.Stdio.eprintln("fresh state in ${data_dir} (no snapshot or event log found)")
+        std.sys.Stdio.eprintln("fresh state in Postgres (no snapshot or events found)")
     }
     if admin_token.len() == 0 {
         std.sys.Stdio.eprintln("admin surface disabled (STANDBY_ADMIN_TOKEN is not set)")
@@ -954,5 +963,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
         0
     } catch {
         _ => 1,
+    }
     }
 }
