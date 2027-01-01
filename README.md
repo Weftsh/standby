@@ -15,3 +15,9 @@ Unlimited tokens. No caps. No overages. During busy times, heavy queues may noti
 ## License
 
 FSL-1.1-ALv2 — see [LICENSE.md](LICENSE.md).
+
+## Development
+
+The gateway app lives in [`gateway/`](gateway/) (Blood), with the product
+and technical specs in [`docs/`](docs/). See [BUILDING.md](BUILDING.md) for
+the layout and the one-command verify entry point (`gateway/check.sh`).
