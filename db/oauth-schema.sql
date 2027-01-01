@@ -1,0 +1,6 @@
+-- POINTER (milestone-3 integration): the OAuth portal identity
+-- tables (users, oauth_identities, sessions, queue_members) were
+-- folded into db/schema.sql as Section 2 when feat/oauth-login
+-- merged onto the Postgres mainline. That file is the canonical
+-- schema; this file remains only so old links do not break.
+-- Do not add DDL here.

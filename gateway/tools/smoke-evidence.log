@@ -58,10 +58,16 @@ data: [DONE]
 {"tick": 0, "queues": 2, "jobs": 3, "ledger_entries": 3, "providers": 1, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 9.527737677871727e-8}
 == 10. leave one job queued and one in-flight, then kill -9 ==
 {"id": 4, "object": "job", "status": "running", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "value_cents": 0, "result": null}
-server killed (pid was 18778)
+server killed (pid was 20367)
 == 11. restart: state, ledger, keys and revocation all survive ==
 NOTICE:  relation "standby_events" already exists, skipping
 NOTICE:  relation "standby_snapshots" already exists, skipping
+NOTICE:  relation "users" already exists, skipping
+NOTICE:  relation "oauth_identities" already exists, skipping
+NOTICE:  relation "sessions" already exists, skipping
+NOTICE:  relation "sessions_user_idx" already exists, skipping
+NOTICE:  relation "queue_members" already exists, skipping
+NOTICE:  relation "queue_members_user_idx" already exists, skipping
 standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
 state restored from Postgres: 2 queue(s), 5 job(s), 3 ledger entries, next event seq 15
 stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
@@ -91,6 +97,12 @@ stub provider finished: 2 job(s)
 == 14. snapshot path: tiny snapshot cadence, kill -9, reboot ==
 NOTICE:  relation "standby_events" already exists, skipping
 NOTICE:  relation "standby_snapshots" already exists, skipping
+NOTICE:  relation "users" already exists, skipping
+NOTICE:  relation "oauth_identities" already exists, skipping
+NOTICE:  relation "sessions" already exists, skipping
+NOTICE:  relation "sessions_user_idx" already exists, skipping
+NOTICE:  relation "queue_members" already exists, skipping
+NOTICE:  relation "queue_members_user_idx" already exists, skipping
 standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
 state restored from Postgres: 2 queue(s), 5 job(s), 5 ledger entries, next event seq 19
 stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
@@ -104,6 +116,12 @@ stub provider finished: 1 job(s)
 standby_snapshots rows: 1; covered events pruned by the snapshot
 NOTICE:  relation "standby_events" already exists, skipping
 NOTICE:  relation "standby_snapshots" already exists, skipping
+NOTICE:  relation "users" already exists, skipping
+NOTICE:  relation "oauth_identities" already exists, skipping
+NOTICE:  relation "sessions" already exists, skipping
+NOTICE:  relation "sessions_user_idx" already exists, skipping
+NOTICE:  relation "queue_members" already exists, skipping
+NOTICE:  relation "queue_members_user_idx" already exists, skipping
 standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
 state restored from Postgres: 2 queue(s), 6 job(s), 6 ledger entries, next event seq 22
 stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
@@ -116,6 +134,12 @@ HTTP 404
 == 16. stripe webhook: a signed deposit provisions a queue end-to-end ==
 NOTICE:  relation "standby_events" already exists, skipping
 NOTICE:  relation "standby_snapshots" already exists, skipping
+NOTICE:  relation "users" already exists, skipping
+NOTICE:  relation "oauth_identities" already exists, skipping
+NOTICE:  relation "sessions" already exists, skipping
+NOTICE:  relation "sessions_user_idx" already exists, skipping
+NOTICE:  relation "queue_members" already exists, skipping
+NOTICE:  relation "queue_members_user_idx" already exists, skipping
 standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
 state restored from Postgres: 2 queue(s), 6 job(s), 6 ledger entries, next event seq 22
 stripe webhook enabled: POST /webhooks/stripe provisions for product prod_Vv1006Q5ezbk8u
@@ -145,6 +169,12 @@ HTTP 200
 == 19. stripe webhook: deposits survive kill -9; redelivery stays deduped ==
 NOTICE:  relation "standby_events" already exists, skipping
 NOTICE:  relation "standby_snapshots" already exists, skipping
+NOTICE:  relation "users" already exists, skipping
+NOTICE:  relation "oauth_identities" already exists, skipping
+NOTICE:  relation "sessions" already exists, skipping
+NOTICE:  relation "sessions_user_idx" already exists, skipping
+NOTICE:  relation "queue_members" already exists, skipping
+NOTICE:  relation "queue_members_user_idx" already exists, skipping
 standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
 state restored from Postgres: 3 queue(s), 6 job(s), 6 ledger entries, next event seq 23
 stripe webhook enabled: POST /webhooks/stripe provisions for product prod_Vv1006Q5ezbk8u
@@ -155,4 +185,46 @@ HTTP 200
 HTTP 200
 {"received": true, "queue": "q-a085912300c6e44294519796"}
 {"tick": 0, "queues": 4, "jobs": 6, "ledger_entries": 6, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 1.6673540936275522e-7}
-== smoke done: ALL ASSERTIONS PASSED ==
+mock-oauth: listening on 127.0.0.1:8796
+== mock oauth provider up on http://127.0.0.1:8796 ==
+== 20. OAuth e2e: GitHub login through the mock provider ==
+mock-oauth: persona set for github: {'subject': '424242', 'email': 'dev@example.com', 'email_verified': True, 'name': 'Dev One'}
+mock-oauth: github authorize -> code mock-github-1 (persona 424242)
+mock-oauth: github token: code mock-github-1 exchanged -> mock-at-github-2
+mock-oauth: github userinfo -> {'id': 424242, 'login': 'dev-one', 'name': 'Dev One', 'email': 'dev@example.com', 'email_verified': True}
+{"user": {"id": 1, "email": "dev@example.com", "display_name": "Dev One"}, "identities": [{"provider": "github", "subject": "424242"}], "queues": []}
+== 21. OAuth negatives: state mismatch and code replay are hard 403s ==
+mock-oauth: github authorize -> code mock-github-3 (persona 424242)
+oauth: state mismatch on github callback; login refused
+mock-oauth: github authorize -> code mock-github-4 (persona 424242)
+mock-oauth: github token: code 'mock-github-1' rejected (unknown or replayed)
+oauth: token exchange failed on github callback (); login refused
+== 22. OAuth linking: verified email links, unverified never does ==
+mock-oauth: persona set for google: {'subject': 'g-777', 'email': 'dev@example.com', 'email_verified': True, 'name': 'Dev One'}
+mock-oauth: google authorize -> code mock-google-5 (persona g-777)
+mock-oauth: google token: code mock-google-5 exchanged -> mock-at-google-6
+mock-oauth: google userinfo -> {'sub': 'g-777', 'email': 'dev@example.com', 'email_verified': True, 'name': 'Dev One'}
+{"user": {"id": 1, "email": "dev@example.com", "display_name": "Dev One"}, "identities": [{"provider": "github", "subject": "424242"}, {"provider": "google", "subject": "g-777"}], "queues": []}
+mock-oauth: persona set for google: {'subject': 'g-888', 'email': 'dev@example.com', 'email_verified': False, 'name': 'Copy Cat'}
+mock-oauth: google authorize -> code mock-google-7 (persona g-888)
+mock-oauth: google token: code mock-google-7 exchanged -> mock-at-google-8
+mock-oauth: google userinfo -> {'sub': 'g-888', 'email': 'dev@example.com', 'email_verified': False, 'name': 'Copy Cat'}
+{"user": {"id": 2, "email": "", "display_name": "Copy Cat"}, "identities": [{"provider": "google", "subject": "g-888"}], "queues": []}
+== 23. queue membership: provisioning with an OAuth owner ==
+{"queue": "portalq", "api_key": "sk-standby-8beb55a786e707ad3efcd951e3a3f5410a822c7eda93c640", "owner_user_id": 1}
+{"user": {"id": 1, "email": "dev@example.com", "display_name": "Dev One"}, "identities": [{"provider": "github", "subject": "424242"}, {"provider": "google", "subject": "g-777"}], "queues": [{"queue": "portalq", "role": "owner"}]}
+== 24. OAuth session survives kill -9; logout revokes ==
+NOTICE:  relation "standby_events" already exists, skipping
+NOTICE:  relation "standby_snapshots" already exists, skipping
+NOTICE:  relation "users" already exists, skipping
+NOTICE:  relation "oauth_identities" already exists, skipping
+NOTICE:  relation "sessions" already exists, skipping
+NOTICE:  relation "sessions_user_idx" already exists, skipping
+NOTICE:  relation "queue_members" already exists, skipping
+NOTICE:  relation "queue_members_user_idx" already exists, skipping
+standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
+state restored from Postgres: 5 queue(s), 6 job(s), 6 ledger entries, next event seq 25
+stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
+{"user": {"id": 1, "email": "dev@example.com", "display_name": "Dev One"}, "identities": [{"provider": "github", "subject": "424242"}, {"provider": "google", "subject": "g-777"}], "queues": [{"queue": "portalq", "role": "owner"}]}
+== 25. portal pages are served same-origin by the gateway ==
+SMOKE FAIL: portal page login.html: expected HTTP 200, got 404

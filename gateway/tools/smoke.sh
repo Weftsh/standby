@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Standby smoke test (milestones 1+2+2.5): provision -> queue -> pull ->
+# Standby smoke test (milestones 1+2+2.5+3, unified): provision -> queue -> pull ->
 # stream -> ledger, then kill -9 and prove restart recovery — all
 # against a real Postgres database (standby_smoke, dropped and
 # recreated fresh below; the gateway has no other store).
@@ -34,6 +34,45 @@ SMOKE_URL="postgresql://standby:standby@127.0.0.1:5432/standby_smoke"
 ADMIN="Authorization: Bearer smoke-admin-token"
 SERVER_PID=""
 DATA="$PWD/tools/.smoke-data"
+
+# OAuth e2e (phases 20-24) runs against a mock provider on its own
+# port; the gateway is configured with mock client ids and endpoint
+# overrides, so no real provider is ever contacted.
+MOCK_PID=""
+MOCK_PORT=8796
+MOCK_BASE=http://127.0.0.1:$MOCK_PORT
+export STANDBY_OAUTH_GITHUB_CLIENT_ID=mock-gh-id
+export STANDBY_OAUTH_GITHUB_CLIENT_SECRET=mock-secret
+export STANDBY_OAUTH_GITHUB_AUTHORIZE_URL=$MOCK_BASE/github/authorize
+export STANDBY_OAUTH_GITHUB_TOKEN_URL=$MOCK_BASE/github/token
+export STANDBY_OAUTH_GITHUB_USERINFO_URL=$MOCK_BASE/github/userinfo
+export STANDBY_OAUTH_GOOGLE_CLIENT_ID=mock-gg-id
+export STANDBY_OAUTH_GOOGLE_CLIENT_SECRET=mock-secret
+export STANDBY_OAUTH_GOOGLE_AUTHORIZE_URL=$MOCK_BASE/google/authorize
+export STANDBY_OAUTH_GOOGLE_TOKEN_URL=$MOCK_BASE/google/token
+export STANDBY_OAUTH_GOOGLE_USERINFO_URL=$MOCK_BASE/google/userinfo
+export STANDBY_PUBLIC_URL=$BASE
+
+hdr_loc() { grep -i '^location:' | tail -1 | sed 's/^[Ll]ocation:[[:space:]]*//' | tr -d '\r'; }
+set_persona() { # json body for the mock's /control/persona
+  curl -s -X POST "$MOCK_BASE/control/persona" -H "Content-Type: application/json" -d "$1" >/dev/null || fail "set_persona failed"
+}
+FLOW_FILE="$PWD/tools/.smoke-flow"
+oauth_login_flow() { # jar provider -> /portal/me JSON on stdout; last code/state in $FLOW_FILE
+  local jar="$1" prov="$2" loc1 loc2 code3 fcode fstate
+  loc1=$(curl -s -i -c "$jar" -b "$jar" "$BASE/auth/$prov/start" | hdr_loc)
+  case "$loc1" in *"/$prov/authorize"*) ;; *) fail "oauth start ($prov) did not redirect to the mock: $loc1" ;; esac
+  loc2=$(curl -s -i "$loc1" | hdr_loc)
+  case "$loc2" in "$BASE/auth/$prov/callback?"*) ;; *) fail "mock authorize ($prov) did not redirect to the gateway callback: $loc2" ;; esac
+  fcode=$(printf '%s' "$loc2" | sed -n 's/.*[?&]code=\([^&]*\).*/\1/p')
+  fstate=$(printf '%s' "$loc2" | sed -n 's/.*[?&]state=\([^&]*\).*/\1/p')
+  [ -n "$fcode" ] && [ -n "$fstate" ] || fail "mock callback URL missing code/state: $loc2"
+  # Via a file, not shell vars: this function runs inside $(...) subshells.
+  printf '%s\n%s\n' "$fcode" "$fstate" > "$FLOW_FILE"
+  code3=$(http_code -b "$jar" -c "$jar" "$loc2")
+  [ "$code3" = "302" ] || fail "gateway callback ($prov) expected 302 to the portal, got $code3"
+  curl -s -b "$jar" "$BASE/portal/me"
+}
 
 psql_admin() { PGPASSWORD=standby psql -h 127.0.0.1 -U standby -d postgres -v ON_ERROR_STOP=1 "$@"; }
 psql_smoke() { PGPASSWORD=standby psql -h 127.0.0.1 -U standby -d standby_smoke -v ON_ERROR_STOP=1 "$@"; }
@@ -94,6 +133,7 @@ kill_server() { # hard kill: recovery must not depend on graceful shutdown
 }
 cleanup() {
   [ -n "$SERVER_PID" ] && { kill "$SERVER_PID" 2>/dev/null || /bin/kill "$SERVER_PID" 2>/dev/null || true; }
+  [ -n "$MOCK_PID" ] && { kill "$MOCK_PID" 2>/dev/null || /bin/kill "$MOCK_PID" 2>/dev/null || true; }
 }
 trap cleanup EXIT
 
@@ -363,5 +403,95 @@ OLINES=$(wc -l < "$DATA/outbox.jsonl")
 OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
 assert_contains "$OUT" '"deposits": 2' "second deposit recorded after restart"
 assert_contains "$OUT" '"queues": 4' "second deposit provisioned its queue"
+
+python3 tools/mock_oauth.py $MOCK_PORT >>"$LOG" 2>&1 &
+MOCK_PID=$!
+MOCK_READY=""
+for i in $(seq 1 50); do
+  if curl -s --max-time 2 "$MOCK_BASE/health" >/dev/null 2>&1; then MOCK_READY=1; break; fi
+  sleep 0.2
+done
+[ -n "$MOCK_READY" ] || fail "mock oauth provider did not come up on $MOCK_BASE"
+say "== mock oauth provider up on $MOCK_BASE =="
+
+say "== 20. OAuth e2e: GitHub login through the mock provider =="
+CODE=$(http_code "$BASE/portal/me")
+expect_code 401 "$CODE" "portal/me without a session"
+CODE=$(http_code "$BASE/portal/me" -H "Authorization: Bearer $APIKEY")
+expect_code 401 "$CODE" "an API key does not open the portal"
+JAR1=$(mktemp); JAR2=$(mktemp); JAR3=$(mktemp); JAR4=$(mktemp); JAR5=$(mktemp)
+set_persona '{"provider": "github", "subject": "424242", "email": "dev@example.com", "email_verified": true, "name": "Dev One"}'
+ME=$(oauth_login_flow "$JAR1" github); say "$ME"
+assert_contains "$ME" '"email": "dev@example.com"' "github login lands on the verified email"
+assert_contains "$ME" '"provider": "github"' "github identity recorded"
+UID1=$(printf '%s' "$ME" | json_field "['user']['id']")
+[ -n "$UID1" ] && [ "$UID1" != "0" ] || fail "portal/me returned no user id"
+CODE=$(http_code "$BASE/v1/queue/status" -b "$JAR1")
+expect_code 401 "$CODE" "a session cookie does not authorize the API"
+CODE=$(http_code "$BASE/portal/me" -H "Cookie: standby_session=deadbeefdeadbeef")
+expect_code 401 "$CODE" "unknown session token rejected"
+
+say "== 21. OAuth negatives: state mismatch and code replay are hard 403s =="
+loc1=$(curl -s -i -c "$JAR2" -b "$JAR2" "$BASE/auth/github/start" | hdr_loc)
+loc2=$(curl -s -i "$loc1" | hdr_loc)
+bad=$(printf '%s' "$loc2" | sed 's/state=[^&]*/state=bogusstate/')
+CODE=$(http_code -b "$JAR2" -c "$JAR2" "$bad")
+expect_code 403 "$CODE" "state mismatch refused"
+CODE=$(http_code "$BASE/portal/me" -b "$JAR2")
+expect_code 401 "$CODE" "state mismatch created no session"
+REPLAY_CODE=$(sed -n '1p' "$FLOW_FILE")
+[ -n "$REPLAY_CODE" ] || fail "no exchanged code recorded for the replay test"
+loc1=$(curl -s -i -c "$JAR3" -b "$JAR3" "$BASE/auth/github/start" | hdr_loc)
+loc2=$(curl -s -i "$loc1" | hdr_loc)
+replay=$(printf '%s' "$loc2" | sed "s/code=[^&]*/code=$REPLAY_CODE/")
+CODE=$(http_code -b "$JAR3" -c "$JAR3" "$replay")
+expect_code 403 "$CODE" "replayed code refused"
+CODE=$(http_code "$BASE/portal/me" -b "$JAR3")
+expect_code 401 "$CODE" "code replay created no session"
+
+say "== 22. OAuth linking: verified email links, unverified never does =="
+set_persona '{"provider": "google", "subject": "g-777", "email": "dev@example.com", "email_verified": true, "name": "Dev One"}'
+ME=$(oauth_login_flow "$JAR4" google); say "$ME"
+UID2=$(printf '%s' "$ME" | json_field "['user']['id']")
+[ "$UID2" = "$UID1" ] || fail "verified-email login should link to user $UID1, got $UID2"
+assert_contains "$ME" '"provider": "google"' "google identity linked onto the same user"
+set_persona '{"provider": "google", "subject": "g-888", "email": "dev@example.com", "email_verified": false, "name": "Copy Cat"}'
+ME=$(oauth_login_flow "$JAR5" google); say "$ME"
+UID3=$(printf '%s' "$ME" | json_field "['user']['id']")
+[ "$UID3" != "$UID1" ] || fail "unverified email must not link to user $UID1"
+assert_contains "$ME" '"email": ""' "unverified email is not stored on the user"
+
+say "== 23. queue membership: provisioning with an OAuth owner =="
+CODE=$(http_code -X POST "$BASE/admin/queues" -H "$ADMIN" -H "Content-Type: application/json" -d '{"id": "owned-bad", "owner_user_id": 999999}')
+expect_code 400 "$CODE" "unknown owner_user_id rejected"
+OUT=$(curl -s -X POST "$BASE/admin/queues" -H "$ADMIN" -H "Content-Type: application/json" -d "{\"id\": \"portalq\", \"owner_user_id\": $UID1}"); say "$OUT"
+assert_contains "$OUT" '"owner_user_id":' "provisioning echoes the owner"
+ME=$(curl -s -b "$JAR1" "$BASE/portal/me"); say "$ME"
+assert_contains "$ME" '"queue": "portalq"' "owner sees the queue in portal/me"
+assert_contains "$ME" '"role": "owner"' "owner role recorded"
+
+say "== 24. OAuth session survives kill -9; logout revokes =="
+kill_server
+start_server ""
+ME=$(curl -s -b "$JAR1" "$BASE/portal/me"); say "$ME"
+assert_contains "$ME" "\"id\": $UID1" "session survives restart (Postgres section-2 tables)"
+CODE=$(http_code -X POST -b "$JAR1" -c "$JAR1" "$BASE/auth/logout")
+expect_code 200 "$CODE" "logout"
+CODE=$(http_code "$BASE/portal/me" -b "$JAR1")
+expect_code 401 "$CODE" "revoked session rejected after logout"
+rm -f "$JAR1" "$JAR2" "$JAR3" "$JAR4" "$JAR5"
+
+say "== 25. portal pages are served same-origin by the gateway =="
+for page in login.html dashboard.html settings.html; do
+  CODE=$(http_code "$BASE/portal/$page")
+  expect_code 200 "$CODE" "portal page $page"
+done
+CODE=$(http_code "$BASE/portal/portal.css")
+expect_code 200 "$CODE" "portal stylesheet"
+BODY=$(curl -s "$BASE/portal/login.html")
+assert_contains "$BODY" "/auth/github/start" "login page links the real GitHub route"
+assert_contains "$BODY" "/auth/google/start" "login page links the real Google route"
+CODE=$(http_code --path-as-is "$BASE/portal/../gateway/main.blood")
+expect_code 404 "$CODE" "portal allowlist refuses path escapes"
 
 say "== smoke done: ALL ASSERTIONS PASSED =="

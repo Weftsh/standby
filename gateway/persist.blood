@@ -28,7 +28,7 @@ namespace standby_gateway
 
 // Field values are escaped so arbitrary prompt/result text survives a
 // tab-separated, one-event-per-line format: \\, \t, \n, \r.
-fn esc(s: str) -> str {
+pub fn esc(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len() + 8)
     for i in 0..s.len() {
         let c = s.byte(i)
@@ -47,7 +47,7 @@ fn esc(s: str) -> str {
     out.to_str() ?? ""
 }
 
-fn unesc(s: str) -> str {
+pub fn unesc(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     let i: u64 = 0
     while i < s.len() {
@@ -72,7 +72,7 @@ fn unesc(s: str) -> str {
     out.to_str() ?? ""
 }
 
-fn split_on(s: str, sep: u8) -> Vec<str> {
+pub fn split_on(s: str, sep: u8) -> Vec<str> {
     let v = Vec.new<str>()
     let start: u64 = 0
     for i in 0..s.len() {
@@ -85,21 +85,21 @@ fn split_on(s: str, sep: u8) -> Vec<str> {
     v
 }
 
-fn f_u64(f: Vec<str>, i: u64) -> u64 {
+pub fn f_u64(f: Vec<str>, i: u64) -> u64 {
     if i < f.len() { std.num.parse_u64(f[i]) ?? 0 } else { 0 }
 }
 
-fn f_f64(f: Vec<str>, i: u64) -> f64 {
+pub fn f_f64(f: Vec<str>, i: u64) -> f64 {
     if i < f.len() { std.num.parse_f64(f[i]) ?? 0.0 } else { 0.0 }
 }
 
 // Escaped string field (unescaped on read).
-fn f_str(f: Vec<str>, i: u64) -> str {
+pub fn f_str(f: Vec<str>, i: u64) -> str {
     if i < f.len() { unesc(f[i]) } else { "".clone() }
 }
 
 // Raw field (numbers, kinds, hex hashes — never escaped at write time).
-fn f_raw(f: Vec<str>, i: u64) -> str {
+pub fn f_raw(f: Vec<str>, i: u64) -> str {
     if i < f.len() { f[i].clone() } else { "".clone() }
 }
 
@@ -348,10 +348,10 @@ pub fn parse_snapshot(text: str) -> LoadedStore {
 
 // ---------- Postgres layer ----------
 
-// The two statements of db/schema.sql section 1, applied at boot so a
+// The statements of db/schema.sql sections 1-2, applied at boot so a
 // fresh empty database works without a separate migration step.
 // schema.sql remains the canonical copy.
-const SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS standby_events (seq bigint PRIMARY KEY, body text NOT NULL); CREATE TABLE IF NOT EXISTS standby_snapshots (seq bigint PRIMARY KEY, state text NOT NULL)"
+pub const SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS standby_events (seq bigint PRIMARY KEY, body text NOT NULL); CREATE TABLE IF NOT EXISTS standby_snapshots (seq bigint PRIMARY KEY, state text NOT NULL); CREATE TABLE IF NOT EXISTS users (id bigint PRIMARY KEY, email text UNIQUE, display_name text NOT NULL DEFAULT '', created_at timestamptz NOT NULL DEFAULT now()); CREATE TABLE IF NOT EXISTS oauth_identities (id bigserial PRIMARY KEY, user_id bigint NOT NULL REFERENCES users(id), provider text NOT NULL, provider_subject text NOT NULL, email_at_provider text NOT NULL DEFAULT '', created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (provider, provider_subject)); CREATE TABLE IF NOT EXISTS sessions (id bigint PRIMARY KEY, user_id bigint NOT NULL REFERENCES users(id), token_hash text NOT NULL UNIQUE, created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, last_seen_at timestamptz NOT NULL DEFAULT now(), user_agent text NOT NULL DEFAULT '', ip text NOT NULL DEFAULT ''); CREATE INDEX IF NOT EXISTS sessions_user_idx ON sessions(user_id); CREATE TABLE IF NOT EXISTS queue_members (queue_id text NOT NULL, user_id bigint NOT NULL REFERENCES users(id), role text NOT NULL CHECK (role IN ('owner', 'admin', 'viewer')), PRIMARY KEY (queue_id, user_id)); CREATE INDEX IF NOT EXISTS queue_members_user_idx ON queue_members(user_id)"
 
 pub const DEFAULT_DATABASE_URL: str = "postgresql://standby:standby@127.0.0.1:5432/standby"
 
@@ -446,6 +446,14 @@ pub fn persist_load(url: str, fallback_ratio: f64) -> LoadedStore needs { Libpq,
             }
             i += 2
         }
+    }
+    // OAuth portal state (schema section 2) is NOT part of the event
+    // log: users / identities / sessions / memberships are loaded
+    // from their own tables, and mutations write through to them
+    // (oauth_pg_apply in oauth.blood).
+    if !oauth_pg_load(pg.conn, mut base) {
+        std.sys.Stdio.eprintln("persistence: oauth state load failed: ${pg_error(pg.conn)}")
+        return LoadedStore { store: base, seq: seq, ok: ok, found: found, pg: pg, db_ok: false }
     }
     store_recover(mut base)
     LoadedStore { store: base, seq: seq, ok: ok, found: found, pg: pg, db_ok: true }

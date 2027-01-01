@@ -111,6 +111,17 @@ pub struct Store {
     stripe_events: Vec<str>, // processed Stripe event ids (idempotency)
     providers: Vec<Provider>,
     window: Vec<f64>, // flat ring buffers: queue_index * FLOOR_WINDOW + slot
+    // OAuth portal login (milestone 3, oauth.blood): the runtime
+    // cache for the users / oauth_identities / sessions /
+    // queue_members Postgres tables (db/schema.sql section 2),
+    // loaded at boot by oauth_pg_load, written through by
+    // oauth_pg_apply.
+    users: Vec<User>,
+    identities: Vec<OAuthIdentity>,
+    sessions: Vec<Session>,
+    members: Vec<QueueMember>,
+    next_user_id: u64,
+    next_session_id: u64,
 }
 
 pub fn Store.new(ratio: f64) -> Store {
@@ -126,6 +137,12 @@ pub fn Store.new(ratio: f64) -> Store {
         stripe_events: Vec.new<str>(),
         providers: Vec.new<Provider>(),
         window: Vec.new<f64>(),
+        users: Vec.new<User>(),
+        identities: Vec.new<OAuthIdentity>(),
+        sessions: Vec.new<Session>(),
+        members: Vec.new<QueueMember>(),
+        next_user_id: 0,
+        next_session_id: 0,
     }
 }
 
