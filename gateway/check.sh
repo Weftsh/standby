@@ -31,6 +31,19 @@ PGPASSWORD=standby psql -h 127.0.0.1 -U standby -d postgres -v ON_ERROR_STOP=1 -
   -c "CREATE DATABASE standby_test"
 PGPASSWORD=standby psql -h 127.0.0.1 -U standby -d standby_test -v ON_ERROR_STOP=1 -q -f ../db/schema.sql
 
+echo "== source integrity: no redaction placeholders in tracked sources =="
+# Regression guard (integration, 2027-01-01): tool-output redaction once
+# corrupted two lines of main.blood with a placeholder string during a
+# merge port. Fail loudly if that placeholder ever lands in a source file
+# again. The pattern is built by concatenation so this script itself does
+# not match.
+REDACT_PAT='<red''acted>'
+if grep -rn "$REDACT_PAT" --include='*.blood' --include='*.sh' --include='*.py' . ../db >/dev/null 2>&1; then
+  echo "CHECK FAIL: redaction placeholder found in sources:" >&2
+  grep -rn "$REDACT_PAT" --include='*.blood' --include='*.sh' --include='*.py' . ../db >&2 || true
+  exit 1
+fi
+
 echo "== [2/5] blood check =="
 "$BLOOD" load .
 "$BLOOD" check
