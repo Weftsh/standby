@@ -41,7 +41,7 @@ echo "== [3/5] blood test =="
 echo "== [4/5] blood build =="
 "$BLOOD" build
 
-echo "== [5/5] smoke test (provisioning, auth, round trip, kill -9 restart recovery, Postgres) =="
+echo "== [5/5] smoke test (provisioning, auth, round trip, kill -9 restart recovery, Stripe webhook, Postgres) =="
 bash tools/smoke.sh
 
 echo "ALL CHECKS PASSED"

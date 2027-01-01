@@ -129,6 +129,13 @@ pub fn ev_tick_body() -> str {
     "tick"
 }
 
+// One deposit event carries the whole provisioning: queue parameters
+// (like ev_queue_body), the key hash, and the deposit record itself,
+// so replay reproduces queue + record + seen marker atomically.
+pub fn ev_deposit_body(d: Deposit, key_hash: str, budget: f64, maint_rate: f64) -> str {
+    "deposit\t${esc(d.event_id)}\t${esc(d.session_id)}\t${esc(d.queue_id)}\t${key_hash}\t${esc(d.email)}\t${d.amount_cents}\t${esc(d.currency)}\t${esc(d.ref_tag)}\t${budget}\t${maint_rate}\t${esc(d.answers)}"
+}
+
 // Apply one log line ("<seq>\t<kind>\t...") to the store. Returns the
 // event's seq, or 0 for a malformed/unknown line (skipped, never fatal:
 // a torn final write at crash time must not brick recovery).
@@ -151,6 +158,18 @@ pub fn store_apply_event(mut s: Store, line: str) -> u64 {
         let _ = store_replay_complete(mut s, f_u64(f, 2), f_u64(f, 3), f_str(f, 5), f_u64(f, 4))
     } else if kind == "tick" {
         store_tick(mut s)
+    } else if kind == "deposit" {
+        let d = Deposit {
+            event_id: f_str(f, 2),
+            session_id: f_str(f, 3),
+            queue_id: f_str(f, 4),
+            email: f_str(f, 6),
+            amount_cents: f_u64(f, 7),
+            currency: f_str(f, 8),
+            ref_tag: f_str(f, 9),
+            answers: f_str(f, 12),
+        }
+        let _ = store_record_deposit(mut s, d, f_raw(f, 5), f_f64(f, 10), f_f64(f, 11))
     } else {
         return 0
     }
@@ -193,6 +212,13 @@ pub fn snapshot_text(s: Store, seq: u64) -> str {
     for pi in 0..s.providers.len() {
         let p = s.providers[pi]
         out.push_str("provider\t${esc(p.id)}\t${p.last_seen_ns}\t${esc(p.models)}\n")
+    }
+    for di in 0..s.deposits.len() {
+        let d = s.deposits[di]
+        out.push_str("deposit\t${esc(d.event_id)}\t${esc(d.session_id)}\t${esc(d.queue_id)}\t${esc(d.email)}\t${d.amount_cents}\t${esc(d.currency)}\t${esc(d.ref_tag)}\t${esc(d.answers)}\n")
+    }
+    for ei in 0..s.stripe_events.len() {
+        out.push_str("stripevt\t${esc(s.stripe_events[ei])}\n")
     }
     out.push_str("end\n")
     out.to_str() ?? ""
@@ -296,6 +322,25 @@ pub fn parse_snapshot(text: str) -> LoadedStore {
             s.reports.push(ReportTotal { provider_id: f_str(f, 1), reported: f_u64(f, 2) })
         } else if kind == "provider" {
             s.providers.push(Provider { id: f_str(f, 1), models: f_str(f, 3), last_seen_ns: f_u64(f, 2) })
+        } else if kind == "deposit" {
+            // The queue itself is restored from its own "queue" line;
+            // the deposit line only restores the record + seen marker.
+            s.deposits.push(Deposit {
+                event_id: f_str(f, 1),
+                session_id: f_str(f, 2),
+                queue_id: f_str(f, 3),
+                email: f_str(f, 4),
+                amount_cents: f_u64(f, 5),
+                currency: f_str(f, 6),
+                ref_tag: f_str(f, 7),
+                answers: f_str(f, 8),
+            })
+            s.stripe_events.push(f_str(f, 1))
+        } else if kind == "stripevt" {
+            let eid = f_str(f, 1)
+            if !store_stripe_seen(s, eid) {
+                s.stripe_events.push(eid)
+            }
         }
     }
     LoadedStore { store: s, seq: seq, ok: true, found: true, pg: Pg.disconnected(), db_ok: false }
@@ -620,4 +665,81 @@ test "postgres: append + snapshot + reload reproduces state (standby_test)" {
             }
         }
     }
+}
+fn sample_deposit() -> Deposit {
+    Deposit {
+        event_id: "evt_smoke_1",
+        session_id: "cs_test_smoke_1",
+        queue_id: stripe_queue_id("evt_smoke_1"),
+        email: "buyer@example.com",
+        amount_cents: 5000,
+        currency: "usd",
+        ref_tag: "angle-a",
+        answers: "[{\"key\":\"queues\",\"dropdown\":{\"value\":\"1\"}}]",
+    }
+}
+
+test "stripe: a deposit provisions once — replaying its event changes nothing" {
+    // The redelivery guard, at store level: the live path records the
+    // deposit and logs ONE event; replaying that event (restart) or
+    // recording the same Stripe event twice must never mint a second
+    // queue or a second deposit record.
+    let s = Store.new(DEFAULT_RATIO)
+    let d = sample_deposit()
+    let kh = hash_api_key("sk-standby-from-stripe")
+    let qi = store_record_deposit(mut s, d, kh, store_budget(DEFAULT_RATIO), store_maint_rate())
+    assert qi != std.u64.MAX
+    assert s.queues.len() == 1
+    assert s.deposits.len() == 1
+    assert store_stripe_seen(s, "evt_smoke_1")
+    assert !store_stripe_seen(s, "evt_other")
+    // the provisioned queue authenticates with the recorded hash only
+    assert store_queue_by_key(s, kh) == qi
+    // second recording attempt: refused, state untouched
+    let again = store_record_deposit(mut s, sample_deposit(), hash_api_key("sk-standby-different"), store_budget(DEFAULT_RATIO), store_maint_rate())
+    assert again == std.u64.MAX
+    assert s.queues.len() == 1
+    assert s.deposits.len() == 1
+    assert store_queue_by_key(s, hash_api_key("sk-standby-different")) == std.u64.MAX
+
+    // and the persisted event replays into a fresh store identically
+    let line = "7\t${ev_deposit_body(sample_deposit(), kh, store_budget(DEFAULT_RATIO), store_maint_rate())}"
+    let r = Store.new(DEFAULT_RATIO)
+    let applied = store_apply_event(mut r, line)
+    assert applied == 7
+    assert r.queues.len() == 1
+    assert r.deposits.len() == 1
+    assert store_stripe_seen(r, "evt_smoke_1")
+    assert r.deposits[0].email == "buyer@example.com"
+    assert r.deposits[0].amount_cents == 5000
+    assert r.deposits[0].ref_tag == "angle-a"
+    assert r.deposits[0].answers.contains("queues")
+    let rqi = store_queue_index(r, stripe_queue_id("evt_smoke_1"))
+    assert rqi != std.u64.MAX
+    assert r.queues[rqi].key_hash == kh
+    assert r.queues[rqi].budget == store_budget(DEFAULT_RATIO)
+    // replaying the same line again (duplicated log tail) is a no-op
+    let _ = store_apply_event(mut r, line)
+    assert r.queues.len() == 1
+    assert r.deposits.len() == 1
+}
+
+test "stripe: deposits and seen markers survive a snapshot round-trip" {
+    let s = Store.new(DEFAULT_RATIO)
+    let kh = hash_api_key("sk-standby-from-stripe")
+    let _ = store_record_deposit(mut s, sample_deposit(), kh, store_budget(DEFAULT_RATIO), store_maint_rate())
+    let text = snapshot_text(s, 9)
+    let loaded = parse_snapshot(text)
+    assert loaded.ok
+    let r = loaded.store
+    assert r.deposits.len() == 1
+    assert r.deposits[0].event_id == "evt_smoke_1"
+    assert r.deposits[0].session_id == "cs_test_smoke_1"
+    assert r.deposits[0].email == "buyer@example.com"
+    assert r.deposits[0].amount_cents == 5000
+    assert r.deposits[0].answers == s.deposits[0].answers
+    assert store_stripe_seen(r, "evt_smoke_1")
+    assert r.stripe_events.len() == 1 // deposit marker + stripevt line dedupe
+    // the queue came back from its own snapshot line, key hash intact
+    assert store_queue_by_key(r, kh) != std.u64.MAX
 }

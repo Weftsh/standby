@@ -72,6 +72,23 @@ pub struct ReportTotal {
     reported: u64,
 }
 
+// ---------- deposits (milestone 3, Stripe) ----------
+
+// One paid founding-queue deposit, recorded when a verified
+// checkout.session.completed for the deposit product arrives. The
+// Stripe event id is the idempotency key: it is remembered in
+// Store.stripe_events, and a redelivery records nothing twice.
+pub struct Deposit {
+    event_id: str, // Stripe event id (evt_...)
+    session_id: str, // checkout session id (cs_...)
+    queue_id: str, // the queue this deposit provisioned
+    email: str, // customer email from the checkout session
+    amount_cents: u64, // amount_total, minor units
+    currency: str,
+    ref_tag: str, // client_reference_id (ad angle tag), "" if absent
+    answers: str, // raw JSON of the session's custom_fields, "" if none
+}
+
 // ---------- providers ----------
 
 pub struct Provider {
@@ -90,6 +107,8 @@ pub struct Store {
     jobs: Vec<Job>,
     ledger: Vec<LedgerEntry>,
     reports: Vec<ReportTotal>,
+    deposits: Vec<Deposit>,
+    stripe_events: Vec<str>, // processed Stripe event ids (idempotency)
     providers: Vec<Provider>,
     window: Vec<f64>, // flat ring buffers: queue_index * FLOOR_WINDOW + slot
 }
@@ -103,6 +122,8 @@ pub fn Store.new(ratio: f64) -> Store {
         jobs: Vec.new<Job>(),
         ledger: Vec.new<LedgerEntry>(),
         reports: Vec.new<ReportTotal>(),
+        deposits: Vec.new<Deposit>(),
+        stripe_events: Vec.new<str>(),
         providers: Vec.new<Provider>(),
         window: Vec.new<f64>(),
     }
@@ -439,6 +460,40 @@ pub fn store_complete(mut s: Store, job_id: u64, reported_tokens: u64) -> bool {
         s.reports.push(ReportTotal { provider_id: pid, reported: reported_tokens })
     }
     true
+}
+
+// ---------- deposit recording (milestone 3, Stripe) ----------
+
+// Has this Stripe event already been processed? Stripe redelivers
+// webhooks (at-least-once), so this check is what stands between a
+// redelivery and a second free queue.
+pub fn store_stripe_seen(s: Store, event_id: str) -> bool {
+    for i in 0..s.stripe_events.len() {
+        if s.stripe_events[i] == event_id {
+            return true
+        }
+    }
+    false
+}
+
+// Record a paid deposit and provision its queue, as one atomic step:
+// the caller persists ONE deposit event, and replaying that event
+// reproduces all three effects (queue, deposit record, seen marker)
+// or none. Returns the new queue's index, or MAX when the event was
+// already recorded or the queue id is taken — the caller treats MAX
+// as "already provisioned" and provisions nothing.
+pub fn store_record_deposit(mut s: Store, move d: Deposit, key_hash: str, budget: f64, maint_rate: f64) -> u64 {
+    if store_stripe_seen(s, d.event_id) {
+        return std.u64.MAX
+    }
+    if store_queue_index(s, d.queue_id) != std.u64.MAX {
+        return std.u64.MAX
+    }
+    let qi = store_add_queue_full(mut s, d.queue_id, key_hash, budget, maint_rate)
+    let event_id = d.event_id.clone()
+    s.deposits.push(d)
+    s.stripe_events.push(event_id)
+    qi
 }
 
 // ---------- persistence replay & recovery (milestone 2) ----------
