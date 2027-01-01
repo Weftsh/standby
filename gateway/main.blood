@@ -22,12 +22,23 @@ namespace standby_gateway
 //   GET  /internal/metrics      ledger + solvency snapshot
 //   POST /admin/queues          provision a queue -> API key, shown ONCE
 //   POST /admin/queues/{id}/revoke    revoke a queue's API key
+//   POST /webhooks/stripe       Stripe checkout.session.completed for
+//                               the deposit product -> auto-provision
+//                               (only when STANDBY_STRIPE_WEBHOOK_SECRET
+//                               is set; otherwise the route is 404)
 //   GET  /health
 //
 // Milestone 2: state is durable (persist.blood — event log + snapshots
 // under STANDBY_DATA_DIR, replayed on boot) and client auth is by real
 // provisioned API keys: only the BLAKE2b-512 hash is ever stored, and
 // the admin surface is guarded by STANDBY_ADMIN_TOKEN.
+//
+// Milestone 3 (track C): a verified Stripe deposit webhook provisions
+// a queue through the same store path as the admin endpoint and
+// records the deposit as a persisted event. The one-time plaintext key
+// goes to the operator outbox (<data dir>/outbox.jsonl, mode 0600) —
+// the DEV delivery mechanism until email delivery exists; at rest the
+// key is still only ever its hash.
 
 const LISTENER: u64 = 9223372036854775808
 const TICK_NS: u64 = 1000000000 // 1s reactor tick: keepalives + hold checks
@@ -291,6 +302,9 @@ pub struct Server {
     gw: Store,
     persist: Persist, // event log + snapshots (persist.blood)
     admin_token: str, // "" = admin surface disabled
+    stripe_secret: str, // "" = webhook route disabled (404)
+    stripe_product: str, // deposit product id the webhook provisions for
+    data_dir: str, // for the operator outbox (outbox.jsonl)
     hold_ns: u64, // bounded hold for non-streaming (§2.7 mode 2)
     keepalive_ns: u64, // SSE keepalive interval (§2.7 mode 1)
     controller_tick_ns: u64, // wall-clock period of one virtual hour
@@ -308,6 +322,29 @@ fn log_event(mut s: Server, body: str) needs { std.sys.Fs, std.sys.Stdio } {
 fn gen_api_key() -> str needs { std.sys.Random } {
     let raw = std.sys.Random.bytes(24) ?? Vec.new<u8>()
     "sk-standby-${hex_encode(raw)}"
+}
+
+// Operator outbox: the DEV delivery mechanism for webhook-provisioned
+// API keys (until email delivery exists). Each line is one JSON object
+// carrying the one-time plaintext key for one deposit. The file is
+// forced to mode 0600 on every append — it holds live credentials, so
+// it must never be group/world-readable, and it must never be
+// committed or shipped with the data dir.
+fn outbox_append(dir: str, line: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let path = "${dir}/outbox.jsonl"
+    // open_mode_os applies the mode at creation: 0600, owner-only.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 384) ?? return
+    let ok: bool = try {
+        std.sys.Fs.write_all(fd, line)?
+        std.sys.Fs.sync(fd, .Stable) ?? ()
+        true
+    } catch {
+        _ => false,
+    }
+    std.sys.Fs.close(move fd) ?? ()
+    if !ok {
+        std.sys.Stdio.eprintln("WARN outbox: key delivery line was NOT written to ${path}")
+    }
 }
 
 priv fn find_client(clients: Vec<Client>, raw: i32) -> Option<u64> {
@@ -502,7 +539,60 @@ fn path_id(req: str, prefix: str) -> u64 {
     std.num.parse_u64(rest[0..digits]) ?? 0
 }
 
-fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+// A verified Stripe event. Signature verification has already passed
+// (stripe.blood); everything here is idempotent — Stripe delivers
+// at-least-once, and the persisted seen-marker makes a redelivery a
+// 200 no-op. Non-deposit events are acknowledged and ignored: Stripe
+// should not retry them, and there is nothing to record.
+fn handle_stripe_event(mut s: Server, mut c: Conn, body: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+    let event_id = stripe_event_id(body)
+    if event_id.len() == 0 {
+        respond(mut c, "200 OK", "{\"received\": true, \"ignored\": \"no event id\"}")
+        return
+    }
+    if store_stripe_seen(s.gw, event_id) {
+        respond(mut c, "200 OK", "{\"received\": true, \"duplicate\": true}")
+        return
+    }
+    if stripe_event_type(body) != "checkout.session.completed" {
+        respond(mut c, "200 OK", "{\"received\": true, \"ignored\": \"event type\"}")
+        return
+    }
+    if !stripe_product_matches(body, s.stripe_product) {
+        respond(mut c, "200 OK", "{\"received\": true, \"ignored\": \"product\"}")
+        return
+    }
+    // A paid deposit: provision exactly one queue through the same
+    // store path the admin endpoint uses, and record the deposit.
+    let queue_id = stripe_queue_id(event_id)
+    let key = gen_api_key()
+    let kh = hash_api_key(key)
+    let budget = store_budget(s.gw.ratio)
+    let maint = store_maint_rate()
+    let d = Deposit {
+        event_id: event_id.clone(),
+        session_id: stripe_session_id(body),
+        queue_id: queue_id.clone(),
+        email: stripe_session_email(body),
+        amount_cents: stripe_amount_total(body),
+        currency: stripe_currency(body),
+        ref_tag: stripe_ref_tag(body),
+        answers: stripe_answers(body),
+    }
+    let qi = store_record_deposit(mut s.gw, d, kh, budget, maint)
+    if qi == std.u64.MAX {
+        respond(mut c, "200 OK", "{\"received\": true, \"duplicate\": true}")
+        return
+    }
+    let dep = s.gw.deposits[s.gw.deposits.len() - 1]
+    log_event(mut s, ev_deposit_body(dep, kh, budget, maint))
+    // DEV key delivery: the one-time plaintext key goes to the
+    // operator outbox (0600), never to the event log or the store.
+    outbox_append(s.data_dir, "{\"queue\": \"${json_escape(queue_id)}\", \"api_key\": \"${key}\", \"email\": \"${json_escape(dep.email)}\", \"stripe_event\": \"${json_escape(event_id)}\", \"session\": \"${json_escape(dep.session_id)}\", \"amount_cents\": ${dep.amount_cents}, \"currency\": \"${json_escape(dep.currency)}\", \"ref\": \"${json_escape(dep.ref_tag)}\"}\n")
+    respond(mut c, "200 OK", "{\"received\": true, \"queue\": \"${json_escape(queue_id)}\"}")
+}
+
+fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
     let req = c.inbox.to_str() ?? ""
 
     if req.starts_with("GET /health") {
@@ -515,11 +605,30 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Fs, std.sys.Stdio
     }
     if req.starts_with("GET /internal/metrics") {
         let worst = store_worst_cost_fraction(s.gw)
-        respond(mut c, "200 OK", "{\"tick\": ${s.gw.tick}, \"queues\": ${s.gw.queues.len()}, \"jobs\": ${s.gw.jobs.len()}, \"ledger_entries\": ${s.gw.ledger.len()}, \"providers\": ${s.gw.providers.len()}, \"worst_cost_fraction\": ${worst}}")
+        respond(mut c, "200 OK", "{\"tick\": ${s.gw.tick}, \"queues\": ${s.gw.queues.len()}, \"jobs\": ${s.gw.jobs.len()}, \"ledger_entries\": ${s.gw.ledger.len()}, \"providers\": ${s.gw.providers.len()}, \"deposits\": ${s.gw.deposits.len()}, \"stripe_events\": ${s.gw.stripe_events.len()}, \"worst_cost_fraction\": ${worst}}")
         return
     }
 
     let body = request_body(req).clone()
+
+    // --- Stripe webhook: deposit -> automatic provisioning ---
+    // Authenticated by the Stripe-Signature header, not by any API
+    // key, so this route sits before both the admin and client auth.
+    if req.starts_with("POST /webhooks/stripe") {
+        if s.stripe_secret.len() == 0 {
+            respond_error(mut c, "404 Not Found", "stripe webhook is not enabled")
+            return
+        }
+        let sig = header_value(req, "stripe-signature")
+        let now_secs = (std.time.wall_ns() / 1000000000).to_u64()
+        if stripe_check(s.stripe_secret, sig, body, now_secs) != STRIPE_OK {
+            // Bad signature or stale timestamp: 400, no state change.
+            respond_error(mut c, "400 Bad Request", "stripe signature verification failed")
+            return
+        }
+        handle_stripe_event(mut s, mut c, body)
+        return
+    }
 
     // --- admin surface: queue provisioning (STANDBY_ADMIN_TOKEN) ---
     if req.starts_with("POST /admin/") {
@@ -727,7 +836,7 @@ fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd) need
     }
 }
 
-fn on_client(mut s: Server, mut poll: std.sys.Poller, raw: i32, writable: bool, dead: bool, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+fn on_client(mut s: Server, mut poll: std.sys.Poller, raw: i32, writable: bool, dead: bool, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
     let .Some(cl) = take_client(mut s, raw) else { return }
     let Client { raw: client_raw, fd, conn: c } = move cl
     if dead {
@@ -823,12 +932,15 @@ fn tick(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll,
 
 // ---------- main loop ----------
 
-pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, move gw: Store, move persist: Persist, admin_token: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, move gw: Store, move persist: Persist, admin_token: str, stripe_secret: str, stripe_product: str, data_dir: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random } {
     let s = Server {
         clients: Vec.new_linear<Client>(),
         gw: gw,
         persist: persist,
         admin_token: admin_token.clone(),
+        stripe_secret: stripe_secret.clone(),
+        stripe_product: stripe_product.clone(),
+        data_dir: data_dir.clone(),
         hold_ns: hold_ns,
         keepalive_ns: keepalive_ns,
         controller_tick_ns: controller_tick_ns,
@@ -884,7 +996,7 @@ pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, move gw: Store, move p
     }
 }
 
-pub fn serve(port: u16, move gw: Store, move persist: Persist, admin_token: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+pub fn serve(port: u16, move gw: Store, move persist: Persist, admin_token: str, stripe_secret: str, stripe_product: str, data_dir: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1024, v6_only: .None })?
     let blocked: Option<std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(listener, true)?
@@ -908,7 +1020,7 @@ pub fn serve(port: u16, move gw: Store, move persist: Persist, admin_token: str,
         },
         .Some(queue) => {
             let q = queue
-            let stopped = run(listener, mut q, move gw, move persist, admin_token, hold_ns, keepalive_ns, controller_tick_ns)
+            let stopped = run(listener, mut q, move gw, move persist, admin_token, stripe_secret, stripe_product, data_dir, hold_ns, keepalive_ns, controller_tick_ns)
             std.sys.Poll.close(mut q) ?? ()
             close_fd(move listener)
             fail stopped
@@ -934,6 +1046,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
     let raw_dir = std.sys.Env.var("STANDBY_DATA_DIR") ?? ""
     let data_dir = if raw_dir.len() > 0 { raw_dir } else { "./data".clone() }
     let admin_token = std.sys.Env.var("STANDBY_ADMIN_TOKEN") ?? ""
+    let stripe_secret = std.sys.Env.var("STANDBY_STRIPE_WEBHOOK_SECRET") ?? ""
+    let stripe_product_raw = std.sys.Env.var("STANDBY_STRIPE_DEPOSIT_PRODUCT") ?? ""
+    let stripe_product = if stripe_product_raw.len() > 0 { stripe_product_raw } else { "prod_Vv1006Q5ezbk8u".clone() }
     let snap_every = env_u64("STANDBY_SNAPSHOT_EVERY", 128)
     // Durable boot: snapshot + event replay + crash recovery. There is
     // no seed queue anymore — queues are provisioned via /admin/queues.
@@ -949,8 +1064,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
     if admin_token.len() == 0 {
         std.sys.Stdio.eprintln("admin surface disabled (STANDBY_ADMIN_TOKEN is not set)")
     }
+    if stripe_secret.len() > 0 {
+        std.sys.Stdio.eprintln("stripe webhook enabled: POST /webhooks/stripe provisions for product ${stripe_product}")
+    } else {
+        std.sys.Stdio.eprintln("stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)")
+    }
     try {
-        serve(port, move gw, move persist, admin_token, hold_secs * 1000000000, keepalive_secs * 1000000000, tick_secs * 1000000000)?
+        serve(port, move gw, move persist, admin_token, stripe_secret, stripe_product, data_dir, hold_secs * 1000000000, keepalive_secs * 1000000000, tick_secs * 1000000000)?
         0
     } catch {
         _ => 1,
