@@ -14,6 +14,8 @@ namespace standby_gateway
 pub struct Queue {
     id: str,
     key_hash: str, // hex BLAKE2b-512 of the API key; the key itself is never stored
+    key_suffix: str, // last 4 chars of the plaintext key, for portal display only ("" = unknown, pre-portal queues)
+    created_ns: u64, // wall-clock creation time (0 = unknown, pre-portal queues)
     revoked: bool, // a revoked key no longer resolves to this queue
     score: f64, // priority score 0..100 (TRD §2.4)
     served: f64, // list $ served this month, gateway-metered only
@@ -55,6 +57,8 @@ pub struct Job {
     idem_key: str, // idempotency key ("" = none)
     result: str, // gateway-accumulated response text
     lease_until_ns: u64, // provider lease deadline, monotonic ns (TRD §2.2); 0 = no live lease. Runtime-only, never persisted.
+    submit_ns: u64, // monotonic submit stamp (portal median wait); 0 = unstamped. Runtime-only, never persisted.
+    done_ns: u64, // monotonic completion stamp (portal median wait); 0 = not completed / unstamped. Runtime-only.
 }
 
 // ---------- ledger ----------
@@ -68,6 +72,7 @@ pub struct LedgerEntry {
     cost: f64, // value * blended cost ratio
     reported: u64, // provider-reported tokens, kept only as a fraud signal
     cached_tokens: u64, // provider's ADVISORY cached-token claim (TRD §4.4); stored for the cache-hit view, never used in value/cost
+    tick: u64, // controller tick (virtual hour) at completion — the portal's "this month" sum buckets on it
 }
 
 pub struct ReportTotal {
@@ -173,6 +178,8 @@ pub fn store_add_queue_full(mut s: Store, id: str, key_hash: str, budget: f64, m
     s.queues.push(Queue {
         id: id.clone(),
         key_hash: key_hash.clone(),
+        key_suffix: "",
+        created_ns: 0,
         revoked: false,
         score: SCORE_MAX,
         served: 0.0,
@@ -261,6 +268,8 @@ pub fn store_submit(mut s: Store, queue_id: str, model: str, prompt: str, max_to
         idem_key: idem_key.clone(),
         result: "",
         lease_until_ns: 0,
+        submit_ns: 0,
+        done_ns: 0,
     })
     id
 }
@@ -485,6 +494,7 @@ pub fn store_complete(mut s: Store, job_id: u64, reported_tokens: u64, cached_to
         cost: value * s.ratio,
         reported: reported_tokens,
         cached_tokens: cached_tokens,
+        tick: s.tick,
     })
     // fraud signal: accumulate the provider's claimed total separately
     let pid = s.jobs[ji].provider_id.clone()
@@ -712,6 +722,157 @@ pub fn store_queue_served(s: Store, queue_id: str) -> f64 {
         return 0.0
     }
     s.queues[qi].served
+}
+
+// ---------- portal derivations (customer portal API) ----------
+
+// Record the display metadata of a freshly provisioned queue's key:
+// the last 4 chars of the plaintext key (safe to show in the portal;
+// the key itself and anything beyond its hash are never stored) and
+// the wall-clock creation time. Called by every provisioning path
+// (admin, Stripe deposit, portal create) before the event is logged,
+// and by event replay with the values the event carried.
+pub fn store_set_key_meta(mut s: Store, queue_id: str, key_suffix: str, created_ns: u64) {
+    let qi = store_queue_index(s, queue_id)
+    if qi == std.u64.MAX {
+        return
+    }
+    s.queues[qi].key_suffix = key_suffix.clone()
+    s.queues[qi].created_ns = created_ns
+}
+
+// Job timing stamps for the portal's median wait. Monotonic ns from
+// the reactor clock, noted by the HTTP layer at submit / completion.
+// Runtime-only (like leases): after a restart, older jobs carry 0
+// and are excluded from the median rather than miscounted.
+pub fn store_note_submit_time(mut s: Store, job_id: u64, now_ns: u64) {
+    let ji = store_job_index(s, job_id)
+    if ji != std.u64.MAX && s.jobs[ji].submit_ns == 0 {
+        s.jobs[ji].submit_ns = now_ns
+    }
+}
+
+pub fn store_note_done_time(mut s: Store, job_id: u64, now_ns: u64) {
+    let ji = store_job_index(s, job_id)
+    if ji != std.u64.MAX {
+        s.jobs[ji].done_ns = now_ns
+    }
+}
+
+// Gateway-counted tokens served for one queue in the controller's
+// current month: the sum over ledger entries completed at or after
+// the current month's first tick. A "month" here is the controller
+// month — MONTH_TICKS virtual hours, the same month the queue's
+// budget B is denominated in (TRD §2.5).
+pub fn store_queue_month_tokens(s: Store, queue_id: str) -> u64 {
+    let month_start = (s.tick / MONTH_TICKS) * MONTH_TICKS
+    let total: u64 = 0
+    for i in 0..s.ledger.len() {
+        if s.ledger[i].queue_id == queue_id && s.ledger[i].tick >= month_start {
+            total += s.ledger[i].tokens
+        }
+    }
+    total
+}
+
+// The model a queue card names: the model of the queue's most recent
+// job, or the launch hero model when the queue has not run anything
+// yet. (Queues are model-agnostic in the store; jobs name models.)
+pub fn store_queue_model(s: Store, queue_id: str) -> str {
+    let i = s.jobs.len()
+    while i > 0 {
+        i -= 1
+        if s.jobs[i].queue_id == queue_id {
+            return s.jobs[i].model.clone()
+        }
+    }
+    "deepseek-flash"
+}
+
+// Customer-facing queue status, derived from controller state:
+//   "maintenance" — the budget tranche B is exhausted (served >= B);
+//     only the maintenance tranche remains (TRD §2.5 amendment).
+//   "at floor" — the priority score is in the floor-only band
+//     (score < 10, TRD §2.4): the queue's jobs dispatch via the
+//     floor tier at the guaranteed floor rate.
+//   "serving" — otherwise: burst service at score-driven priority.
+pub fn portal_queue_status(q: Queue) -> str {
+    if q.served >= q.budget {
+        return "maintenance"
+    }
+    if q.score < 10.0 {
+        return "at floor"
+    }
+    "serving"
+}
+
+// The guaranteed floor rate for a model on this queue, in tok/s:
+// the floor is a VALUE rate (budget / 720 per hour, TRD §2.5
+// amendment) converted at the model's list price. This is the real
+// number the controller guarantees — at the default ratio it is
+// ~91 tok/s for deepseek-flash, not the ~180 of the early marketing
+// drafts (which assumed a cheaper supply ratio).
+pub fn portal_floor_toks(q: Queue, model: str) -> f64 {
+    portal_floor_toks_budget(q.budget, model)
+}
+
+// The same conversion from a bare budget (the status ticket has no
+// single queue to point at; it uses the standard budget B).
+pub fn portal_floor_toks_budget(budget: f64, model: str) -> f64 {
+    let price = model_price(model)
+    if price <= 0.0 {
+        return 0.0
+    }
+    let value_per_hour = budget / FLOOR_DIVISOR // $ of list value per hour
+    let tokens_per_hour = value_per_hour * 1000000.0 / price
+    tokens_per_hour / 3600.0
+}
+
+pub struct WaitSample {
+    queue_id: str,
+    wait_ns: u64,
+}
+
+// Waits (completion stamp − submit stamp) of jobs completed within
+// the last hour of reactor time. Jobs missing either stamp (submitted
+// before this build, or restored by a restart) are excluded — the
+// portal shows no median rather than a wrong one.
+pub fn store_completed_waits(s: Store, now_ns: u64) -> Vec<WaitSample> {
+    let out = Vec.new<WaitSample>()
+    let hour: u64 = 3600000000000
+    for i in 0..s.jobs.len() {
+        let j = s.jobs[i]
+        if j.state == JOB_DONE && j.submit_ns > 0 && j.done_ns >= j.submit_ns && j.done_ns <= now_ns && now_ns - j.done_ns < hour {
+            out.push(WaitSample { queue_id: j.queue_id.clone(), wait_ns: j.done_ns - j.submit_ns })
+        }
+    }
+    out
+}
+
+// Median of a list of waits in ns, or -1.0 when the list is empty.
+pub fn median_wait_ns(waits: Vec<u64>) -> f64 {
+    if waits.len() == 0 {
+        return -1.0
+    }
+    // insertion sort: wait lists are small (one hour of completions)
+    let v = Vec.new<u64>()
+    for i in 0..waits.len() {
+        v.push(waits[i])
+    }
+    for i in 1..v.len() {
+        let x = v[i]
+        let j = i
+        while j > 0 && v[j - 1] > x {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+    }
+    let mid = v.len() / 2
+    if v.len() % 2 == 1 {
+        return v[mid].to_f64()
+    }
+    (v[mid - 1].to_f64() + v[mid].to_f64()) / 2.0
 }
 
 // ---------- tests ----------
@@ -994,6 +1155,102 @@ test "lease: chunk posts and heartbeats extend the lease past its nominal expiry
     assert store_complete(mut s, id, 2, 0)
     assert s.ledger.len() == 1
     assert s.ledger[0].tokens == 2
+}
+
+test "portal: queue status derives from controller state (serving / at floor / maintenance)" {
+    let s = Store.new(DEFAULT_RATIO)
+    let qi = store_add_queue(mut s, "q", "h-q")
+    // fresh queue: full score, nothing served -> serving
+    assert portal_queue_status(s.queues[qi]) == "serving"
+    // score burned into the floor-only band (TRD §2.4: score < 10)
+    s.queues[qi].score = 9.5
+    assert portal_queue_status(s.queues[qi]) == "at floor"
+    s.queues[qi].score = 10.0
+    assert portal_queue_status(s.queues[qi]) == "serving"
+    // budget exhausted: maintenance wins over the score band
+    s.queues[qi].score = 5.0
+    s.queues[qi].served = s.queues[qi].budget
+    assert portal_queue_status(s.queues[qi]) == "maintenance"
+    s.queues[qi].served = s.queues[qi].budget + 1.0
+    assert portal_queue_status(s.queues[qi]) == "maintenance"
+}
+
+test "portal: month tokens sum counts only the current controller month" {
+    let s = Store.new(DEFAULT_RATIO)
+    let _ = store_add_queue(mut s, "q", "h-q")
+    let _ = store_add_queue(mut s, "other", "h-other")
+    let _ = store_submit(mut s, "q", "deepseek-flash", "one", 100, "")
+    assert run_one(mut s, 10) != 0
+    assert store_queue_month_tokens(s, "q") == 10
+    assert store_queue_month_tokens(s, "other") == 0
+    // roll a full controller month: the sum resets with the month
+    for _ in 0..MONTH_TICKS {
+        store_tick(mut s)
+    }
+    assert s.tick == MONTH_TICKS
+    assert store_queue_month_tokens(s, "q") == 0
+    // new completions count toward the new month, exactly
+    let _ = store_submit(mut s, "q", "deepseek-flash", "two", 100, "")
+    assert run_one(mut s, 7) != 0
+    assert store_queue_month_tokens(s, "q") == 7
+    // the ledger still holds both months; only the sum is windowed
+    assert s.ledger.len() == 2
+    assert store_gateway_tokens_total(s) == 17
+}
+
+test "portal: median wait uses real submit/done stamps and excludes unstamped jobs" {
+    let s = Store.new(DEFAULT_RATIO)
+    let _ = store_add_queue(mut s, "q", "h-q")
+    let t0: u64 = 100000000000 // reactor monotonic ns
+    // no completions yet: no median (the API emits null, never a fake)
+    assert median_wait_ns(Vec.new<u64>()) == -1.0
+    assert store_completed_waits(s, t0).len() == 0
+    // two stamped jobs: waits of 5s and 15s -> median 10s
+    let a = store_submit(mut s, "q", "deepseek-flash", "a", 100, "")
+    store_note_submit_time(mut s, a, t0)
+    let b = store_submit(mut s, "q", "deepseek-flash", "b", 100, "")
+    store_note_submit_time(mut s, b, t0)
+    // an unstamped job (pre-wiring style): completes but has no stamps
+    let c = store_submit(mut s, "q", "deepseek-flash", "c", 100, "")
+    // run them in submit order through a provider
+    let pa = store_pull(mut s, "p", all_models(), t0)
+    assert pa == a
+    let _ = store_chunk(mut s, a, "x", t0)
+    assert store_complete(mut s, a, 1, 0)
+    store_note_done_time(mut s, a, t0 + 5000000000)
+    let pb = store_pull(mut s, "p", all_models(), t0)
+    assert pb == b
+    let _ = store_chunk(mut s, b, "x", t0)
+    assert store_complete(mut s, b, 1, 0)
+    store_note_done_time(mut s, b, t0 + 15000000000)
+    let pc = store_pull(mut s, "p", all_models(), t0)
+    assert pc == c
+    let _ = store_chunk(mut s, c, "x", t0)
+    assert store_complete(mut s, c, 1, 0)
+    // sampled one minute after the last completion: a and b only
+    let samples = store_completed_waits(s, t0 + 60000000000)
+    assert samples.len() == 2
+    let waits = Vec.new<u64>()
+    for i in 0..samples.len() {
+        waits.push(samples[i].wait_ns)
+    }
+    assert median_wait_ns(waits) == 10000000000.0
+    // two hours later everything has aged out of the window
+    assert store_completed_waits(s, t0 + 7205000000000).len() == 0
+}
+
+test "portal: floor tok/s converts the value floor at the model's list price" {
+    let s = Store.new(DEFAULT_RATIO)
+    let qi = store_add_queue(mut s, "q", "h-q")
+    // deepseek-flash at $1.50/1M: (B/720 $/hr) / $1.5e-6 per token / 3600
+    let expect = (store_budget(DEFAULT_RATIO) / 720.0) * 1000000.0 / 1.50 / 3600.0
+    assert portal_floor_toks(s.queues[qi], "deepseek-flash") == expect
+    assert portal_floor_toks_budget(store_budget(DEFAULT_RATIO), "deepseek-flash") == expect
+    // a 6x pricier model gets a 6x lower token floor — the floor is a
+    // value rate, mix-proof by construction (TRD §2.5 amendment)
+    let kimi = portal_floor_toks(s.queues[qi], "kimi-pro")
+    assert kimi > 0.0 && kimi < expect / 5.9 && kimi > expect / 6.1
+    assert portal_floor_toks(s.queues[qi], "no-such-model") == 0.0
 }
 
 test "cached_tokens: advisory only — an absurd claim cannot move value, cost, or served" {

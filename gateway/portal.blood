@@ -1,0 +1,428 @@
+namespace standby_gateway
+
+// Customer portal JSON API (portal wiring milestone) — spec: the
+// /portal/api/ section of BUILDING.md.
+//
+// This is the data plane behind portal/dashboard.html and
+// portal/settings.html. Auth rule, with no exceptions: the
+// standby_session cookie, and ONLY the cookie. Queue API keys are
+// never consulted here (a request carrying one and no cookie gets
+// 401), and session cookies never authorize /v1/* (the client
+// surface looks up key hashes; a cookie is not a key). The two
+// auth systems stay disjoint by construction.
+//
+// Every number the portal shows is derived from live store state at
+// request time — ledger sums, controller fields, provider heartbeat
+// telemetry. Where the underlying data does not exist (no live
+// provider, no completed jobs in the window), the API returns null
+// and the page renders a dash. It never invents a number.
+//
+// Customer-language rule (Lundin, 2027-01-01): no budget dollars in
+// anything this API returns. The throttle is expressed as priority
+// score and speed; served volume as tokens.
+
+// ---------- small helpers ----------
+
+fn round_u64(v: f64) -> u64 {
+    if v <= 0.0 {
+        return 0
+    }
+    (v + 0.5).to_u64()
+}
+
+// First numeric value for `key` in a flat-ish JSON body, as f64.
+// -1.0 when absent or unparseable. Used for provider heartbeat
+// telemetry (the raw heartbeat body is what Provider.models holds).
+fn json_f64(body: str, key: str) -> f64 {
+    let pat = "\"${key}\""
+    let at = find_sub(body, pat)
+    if at == std.u64.MAX {
+        return -1.0
+    }
+    let rest = body[at + pat.len()..body.len()]
+    let colon = find_sub(rest, ":")
+    if colon == std.u64.MAX {
+        return -1.0
+    }
+    let v = rest[colon + 1..rest.len()].trim()
+    let n: u64 = 0
+    while n < v.len() {
+        let c = v.byte(n)
+        if (c >= 48 && c <= 57) || c == 46 || c == 45 {
+            n += 1
+        } else {
+            break
+        }
+    }
+    if n == 0 {
+        return -1.0
+    }
+    std.num.parse_f64(v[0..n]) ?? -1.0
+}
+
+// A provider is LIVE when its last heartbeat is at most 15s old
+// (three missed beats at the 5s cadence). last_seen_ns is on the
+// reactor's monotonic clock; rows restored from a snapshot carry a
+// previous boot's clock and read as not-live until a fresh heartbeat
+// lands — the guard below keeps the subtraction from underflowing.
+fn provider_live(p: Provider, now_ns: u64) -> bool {
+    p.last_seen_ns > 0 && p.last_seen_ns <= now_ns && now_ns - p.last_seen_ns <= 15000000000
+}
+
+// Fleet delivered tok/s: the sum of live providers' heartbeat EWMA
+// (telemetry.delivered_tok_s_ewma, inference/provider_agent.py).
+// -1.0 when no provider is live — the API emits null, not 0: zero
+// would claim the fleet is up and delivering nothing.
+fn portal_fleet_burst(s: Store, now_ns: u64) -> f64 {
+    let total: f64 = 0.0
+    let any = false
+    for i in 0..s.providers.len() {
+        if provider_live(s.providers[i], now_ns) {
+            any = true
+            let v = json_f64(s.providers[i].models, "delivered_tok_s_ewma")
+            if v > 0.0 {
+                total += v
+            }
+        }
+    }
+    if !any {
+        return -1.0
+    }
+    total
+}
+
+fn epoch_secs(ns: u64) -> u64 {
+    ns / 1000000000
+}
+
+fn user_display(s: Store, user_id: u64) -> str {
+    let ui = oauth_user_index(s, user_id)
+    if ui == std.u64.MAX {
+        return ""
+    }
+    if s.users[ui].display_name.len() > 0 {
+        return s.users[ui].display_name.clone()
+    }
+    s.users[ui].email.clone()
+}
+
+fn user_email(s: Store, user_id: u64) -> str {
+    let ui = oauth_user_index(s, user_id)
+    if ui == std.u64.MAX {
+        return ""
+    }
+    s.users[ui].email.clone()
+}
+
+// ---------- JSON builders ----------
+
+// One queue as the dashboard renders it. `role` is the CALLER's role
+// on this queue. Derivations (BUILDING.md "Portal API"):
+//   status    — portal_queue_status (controller state)
+//   model     — most recent job's model, hero model before any job
+//   tokens    — gateway-counted ledger sum for the current month
+//   speed_now — floor mode (status at floor / maintenance): the
+//               per-model guaranteed floor tok/s; burst mode: the
+//               fleet's live delivered tok/s, null when no provider
+//               is live
+//   keys      — the queue's ONE key (the store's key model): id "1",
+//               display suffix + creation time, never the key or hash
+fn portal_queue_json(s: Store, qi: u64, role: str, now_ns: u64) -> str {
+    let q = s.queues[qi]
+    let model = store_queue_model(s, q.id)
+    let status = portal_queue_status(q)
+    let speed = std.bytes.Bytes.with_capacity(64)
+    if status == "serving" {
+        let burst = portal_fleet_burst(s, now_ns)
+        if burst < 0.0 {
+            speed.push_str("{\"tok_per_sec\": null, \"mode\": \"burst\"}")
+        } else {
+            speed.push_str("{\"tok_per_sec\": ${round_u64(burst)}, \"mode\": \"burst\"}")
+        }
+    } else {
+        speed.push_str("{\"tok_per_sec\": ${round_u64(portal_floor_toks(q, model))}, \"mode\": \"floor\"}")
+    }
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"id\": \"${json_escape(q.id)}\", \"name\": \"${json_escape(q.id)}\", \"model\": \"${json_escape(model)}\", \"role\": \"${json_escape(role)}\", \"status\": \"${status}\", \"priority_score\": ${round_u64(q.score)}, \"tokens_served_this_month\": ${store_queue_month_tokens(s, q.id)}, \"speed_now\": ${speed.to_str() ?? "{}"}, \"concurrent_streams\": {\"cap\": ${CONCURRENCY_CAP}, \"in_flight\": ${q.in_flight}}, \"members\": [")
+    let first = true
+    for i in 0..s.members.len() {
+        if s.members[i].queue_id == q.id {
+            if !first {
+                out.push_str(", ")
+            }
+            first = false
+            let m = s.members[i]
+            out.push_str("{\"user_id\": ${m.user_id}, \"user\": \"${json_escape(user_display(s, m.user_id))}\", \"email\": \"${json_escape(user_email(s, m.user_id))}\", \"role\": \"${json_escape(m.role)}\"}")
+        }
+    }
+    out.push_str("], \"keys\": [{\"id\": \"1\", \"suffix\": ")
+    if q.key_suffix.len() > 0 {
+        out.push_str("\"${json_escape(q.key_suffix)}\"")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(", \"created_at\": ")
+    if q.created_ns > 0 {
+        out.push_str("${epoch_secs(q.created_ns)}")
+    } else {
+        out.push_str("null")
+    }
+    let rev = if q.revoked { "true" } else { "false" }
+    out.push_str(", \"revoked\": ${rev}}]}")
+    out.to_str() ?? "{}"
+}
+
+// GET /portal/api/me — the signed-in user, their identity links
+// (both providers, linked or not), and their sessions.
+fn portal_me_json(s: Store, user_id: u64, current_session_id: u64) -> str {
+    let ui = oauth_user_index(s, user_id)
+    if ui == std.u64.MAX {
+        return ""
+    }
+    let u = s.users[ui]
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"user\": {\"id\": ${u.id}, \"email\": \"${json_escape(u.email)}\", \"display_name\": \"${json_escape(u.display_name)}\", \"created_at\": ${epoch_secs(u.created_ns)}}, \"identities\": [")
+    let provs = Vec.new<str>()
+    provs.push("github")
+    provs.push("google")
+    for pi in 0..provs.len() {
+        if pi > 0 {
+            out.push_str(", ")
+        }
+        let linked = false
+        let pemail = "".clone()
+        for i in 0..s.identities.len() {
+            if s.identities[i].user_id == user_id && s.identities[i].provider == provs[pi] {
+                linked = true
+                pemail = s.identities[i].email_at_provider.clone()
+                break
+            }
+        }
+        let l = if linked { "true" } else { "false" }
+        out.push_str("{\"provider\": \"${provs[pi]}\", \"linked\": ${l}, \"email\": \"${json_escape(pemail)}\"}")
+    }
+    out.push_str("], \"sessions\": [")
+    let first = true
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].user_id == user_id {
+            if !first {
+                out.push_str(", ")
+            }
+            first = false
+            let cur = if s.sessions[i].id == current_session_id { "true" } else { "false" }
+            out.push_str("{\"id\": ${s.sessions[i].id}, \"created_at\": ${epoch_secs(s.sessions[i].created_ns)}, \"last_seen_at\": ${epoch_secs(s.sessions[i].last_seen_ns)}, \"current\": ${cur}}")
+        }
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+// GET /portal/api/status — the Now Serving ticket. Burst and floor
+// are fleet figures; the median wait is over the CALLER's queues'
+// jobs completed in the last hour (real submit→complete stamps).
+fn portal_status_json(s: Store, user_id: u64, now_ns: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let burst = portal_fleet_burst(s, now_ns)
+    out.push_str("{\"burst_tok_per_sec\": ")
+    if burst < 0.0 {
+        out.push_str("null")
+    } else {
+        out.push_str("${round_u64(burst)}")
+    }
+    out.push_str(", \"floor_tok_per_sec\": ${round_u64(portal_floor_toks_budget(store_budget(s.ratio), "deepseek-flash"))}")
+    let mine = Vec.new<str>()
+    for i in 0..s.members.len() {
+        if s.members[i].user_id == user_id {
+            mine.push(s.members[i].queue_id.clone())
+        }
+    }
+    let waits = Vec.new<u64>()
+    let samples = store_completed_waits(s, now_ns)
+    for i in 0..samples.len() {
+        for j in 0..mine.len() {
+            if samples[i].queue_id == mine[j] {
+                waits.push(samples[i].wait_ns)
+                break
+            }
+        }
+    }
+    let median = median_wait_ns(waits)
+    out.push_str(", \"median_wait_secs\": ")
+    if median < 0.0 {
+        out.push_str("null")
+    } else {
+        out.push_str("${round_u64(median / 1000000000.0)}")
+    }
+    out.push_str(", \"queues\": ${mine.len()}}")
+    out.to_str() ?? "{}"
+}
+
+// ---------- queue creation (the portal's own provisioning path) ----------
+
+// Queue ids double as display names in the portal, so they keep the
+// slug shape the admin endpoint's ids already use in practice:
+// letters, digits, dash, underscore; 1..64 chars; must start with a
+// letter or digit.
+fn valid_queue_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95
+        if !ok {
+            return false
+        }
+        if i == 0 && (c == 45 || c == 95) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn key_suffix_of(key: str) -> str {
+    if key.len() < 4 {
+        return ""
+    }
+    key[key.len() - 4..key.len()].clone()
+}
+
+// ---------- the handler ----------
+
+// All /portal/api/ routes. Session-cookie auth is resolved ONCE,
+// here, before any route runs; every route below can assume a live
+// user. `now_ns` is the reactor's monotonic clock (provider liveness,
+// wait windows); `wall_ns` is wall time (session validation, queue
+// creation stamps).
+pub fn handle_portal_api(mut s: Server, mut c: Conn, req: str, now_ns: u64, wall_ns: u64) needs { std.sys.Stdio, std.sys.Random, Libpq } {
+    let token = cookie_value(req, "standby_session")
+    let chk = oauth_check_session(mut s.gw, token, wall_ns)
+    for i in 0..chk.events.len() {
+        log_oauth(mut s, chk.events[i])
+    }
+    if chk.user_id == std.u64.MAX {
+        respond_error(mut c, "401 Unauthorized", "no live session")
+        return
+    }
+    let user_id = chk.user_id
+    let current_session = oauth_session_id_for_token(s.gw, token)
+    let path = request_path(req)
+    let body = request_body(req).clone()
+
+    if req.starts_with("GET /portal/api/me") {
+        let json = portal_me_json(s.gw, user_id, current_session)
+        if json.len() == 0 {
+            respond_error(mut c, "401 Unauthorized", "no live session")
+            return
+        }
+        respond(mut c, "200 OK", json)
+        return
+    }
+    if req.starts_with("GET /portal/api/queues") {
+        let out = std.bytes.Bytes.with_capacity(1024)
+        out.push_str("{\"queues\": [")
+        let first = true
+        for i in 0..s.gw.members.len() {
+            if s.gw.members[i].user_id == user_id {
+                let qi = store_queue_index(s.gw, s.gw.members[i].queue_id)
+                if qi == std.u64.MAX {
+                    continue
+                }
+                if !first {
+                    out.push_str(", ")
+                }
+                first = false
+                out.push_str(portal_queue_json(s.gw, qi, s.gw.members[i].role, now_ns))
+            }
+        }
+        out.push_str("]}")
+        respond(mut c, "200 OK", out.to_str() ?? "{\"queues\": []}")
+        return
+    }
+    if req.starts_with("GET /portal/api/status") {
+        respond(mut c, "200 OK", portal_status_json(s.gw, user_id, now_ns))
+        return
+    }
+    if req.starts_with("POST /portal/api/queues") && path == "/portal/api/queues" {
+        let name = json_str(body, "name")
+        if !valid_queue_name(name) {
+            respond_error(mut c, "400 Bad Request", "queue name must be 1-64 chars of letters, digits, dash, underscore")
+            return
+        }
+        if store_queue_index(s.gw, name) != std.u64.MAX {
+            respond_error(mut c, "409 Conflict", "a queue with that name already exists")
+            return
+        }
+        let key = gen_api_key()
+        let kh = hash_api_key(key)
+        let suffix = key_suffix_of(key)
+        let qi = store_add_queue(mut s.gw, name, kh)
+        store_set_key_meta(mut s.gw, name, suffix, wall_ns)
+        let qbudget = s.gw.queues[qi].budget
+        let qmaint = s.gw.queues[qi].maint_rate
+        log_event(mut s, ev_queue_body2(name, kh, qbudget, qmaint, suffix, wall_ns))
+        let mb = oauth_add_member(mut s.gw, name, user_id, "owner")
+        log_oauth(mut s, mb)
+        let qj = portal_queue_json(s.gw, qi, "owner", now_ns)
+        // The plaintext key is returned exactly once, here — the
+        // same rule as the admin and Stripe provisioning paths.
+        respond(mut c, "201 Created", "{\"queue\": ${qj}, \"api_key\": \"${key}\"}")
+        return
+    }
+    if req.starts_with("POST /portal/api/queues/") && path.ends_with("/revoke") {
+        // /portal/api/queues/{id}/keys/{key_id}/revoke
+        let parts = split_on(path, 47)
+        if parts.len() != 8 || parts[5] != "keys" {
+            respond_error(mut c, "404 Not Found", "unknown portal route")
+            return
+        }
+        let qid = parts[3].clone()
+        let key_id = parts[6].clone()
+        let role = oauth_member_role(s.gw, qid, user_id)
+        if role.len() == 0 {
+            respond_error(mut c, "404 Not Found", "no such queue")
+            return
+        }
+        if role == "viewer" {
+            respond_error(mut c, "403 Forbidden", "viewers cannot revoke keys")
+            return
+        }
+        if key_id != "1" {
+            respond_error(mut c, "404 Not Found", "no such key")
+            return
+        }
+        if !store_revoke_queue(mut s.gw, qid) {
+            respond_error(mut c, "404 Not Found", "no such queue")
+            return
+        }
+        log_event(mut s, ev_revoke_body(qid))
+        respond(mut c, "200 OK", "{\"ok\": true, \"queue\": \"${json_escape(qid)}\", \"revoked\": true}")
+        return
+    }
+    if req.starts_with("POST /portal/api/sessions/") && path.ends_with("/revoke") {
+        // /portal/api/sessions/{id}/revoke — own OTHER sessions only.
+        let parts = split_on(path, 47)
+        if parts.len() != 6 {
+            respond_error(mut c, "404 Not Found", "unknown portal route")
+            return
+        }
+        let sid = std.num.parse_u64(parts[4]) ?? 0
+        let si = oauth_session_index_by_id(s.gw, sid)
+        if si == std.u64.MAX || s.gw.sessions[si].user_id != user_id {
+            // Not yours (or not there): 404, never a hint it exists.
+            respond_error(mut c, "404 Not Found", "no such session")
+            return
+        }
+        if sid == current_session {
+            respond_error(mut c, "400 Bad Request", "revoking the current session is logout; use POST /auth/logout")
+            return
+        }
+        let ended = oauth_revoke_session_by_id(mut s.gw, sid)
+        if ended.len() > 0 {
+            log_oauth(mut s, ended)
+        }
+        respond(mut c, "200 OK", "{\"ok\": true, \"revoked\": ${sid}}")
+        return
+    }
+    respond_error(mut c, "404 Not Found", "unknown portal route")
+}

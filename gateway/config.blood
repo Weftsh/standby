@@ -11,6 +11,7 @@ pub const DEFAULT_RATIO: f64 = 0.55 // blended supply cost ratio (Phase 0, Flex-
 pub const MAINT_FRACTION: f64 = 0.15 // maintenance tranche <= 15% of net revenue
 pub const MAINT_WORST_RATIO: f64 = 0.75 // maintenance sized at worst-case cost ratio
 pub const MONTH_HOURS: f64 = 720.0
+pub const MONTH_TICKS: u64 = 720 // MONTH_HOURS as controller ticks (one tick = one virtual hour)
 
 // --- priority score (TRD §2.4) ---
 pub const BURN_PER_DOLLAR: f64 = 2.5 // priority points burned per $1 of list value served
