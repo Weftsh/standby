@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="icon" href="data:," />
+    <title>Dashboard — Standby</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="portal.css" />
+  </head>
+  <body>
+    <header class="site-head">
+      <div class="wrap head-in">
+        <a class="wordmark" href="../index.html"><span class="lamp" aria-hidden="true"></span>STANDBY</a>
+        <nav class="head-nav" aria-label="Portal">
+          <a href="dashboard.html" aria-current="page">Dashboard</a>
+          <a href="settings.html">Settings</a>
+          <a href="#" data-placeholder>Log out</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <div class="wrap">
+        <div class="page-head">
+          <h1>Dashboard</h1>
+          <p class="plan-strip">Founding cohort — $200/mo per queue, locked for 12 months · Standard price $250/mo · 2 queues</p>
+        </div>
+
+        <!-- Now serving -->
+        <section class="block" aria-label="Network status">
+          <div class="ticket">
+            <div class="ticket-head">
+              <span class="lamp" aria-hidden="true"></span>
+              <span class="now">NOW SERVING — <b>QUEUE agents-main</b></span>
+              <span class="sample-tag">SAMPLE</span>
+            </div>
+            <div class="ticket-body">
+              <div class="tstat">
+                <p class="k">BURST SPEED</p>
+                <p class="v">~812 <small>tok/s</small></p>
+              </div>
+              <div class="tstat floor">
+                <p class="k">FLOOR · GUARANTEED</p>
+                <p class="v">180 <small>tok/s</small></p>
+              </div>
+              <div class="tstat">
+                <p class="k">MEDIAN WAIT</p>
+                <p class="v">~15 <small>sec</small></p>
+              </div>
+            </div>
+            <p class="ticket-foot">Live network status for your queues. Floor is guaranteed — it never drops to zero.</p>
+          </div>
+        </section>
+
+        <!-- Queues -->
+        <section class="block" aria-labelledby="queues-h">
+          <div class="block-head">
+            <h2 id="queues-h">Your queues</h2>
+            <span class="spacer"></span>
+            <a class="btn btn-accent btn-small" href="#" data-placeholder>New queue</a>
+          </div>
+          <div class="queue-list">
+            <article class="queue-card">
+              <div class="queue-top">
+                <h3 class="queue-name">agents-main</h3>
+                <span class="pill pill-live">Serving</span>
+              </div>
+              <div class="queue-stats">
+                <div class="qstat">
+                  <p class="k">MODEL</p>
+                  <p class="v mono">deepseek-v4.1-flash</p>
+                </div>
+                <div class="qstat">
+                  <p class="k">PRIORITY SCORE</p>
+                  <p class="v">87</p>
+                </div>
+                <div class="qstat">
+                  <p class="k">SERVED THIS MONTH</p>
+                  <p class="v">$186.40</p>
+                </div>
+                <div class="qstat">
+                  <p class="k">BUDGET REMAINING</p>
+                  <p class="v">$166.60 <span class="of">of $353.00</span></p>
+                </div>
+                <div class="qstat">
+                  <p class="k">CONCURRENT STREAMS</p>
+                  <p class="v">4</p>
+                </div>
+              </div>
+            </article>
+
+            <article class="queue-card">
+              <div class="queue-top">
+                <h3 class="queue-name">night-batch</h3>
+                <span class="pill">At floor</span>
+              </div>
+              <div class="queue-stats">
+                <div class="qstat">
+                  <p class="k">MODEL</p>
+                  <p class="v mono">deepseek-v4.1-flash</p>
+                </div>
+                <div class="qstat">
+                  <p class="k">PRIORITY SCORE</p>
+                  <p class="v">6</p>
+                </div>
+                <div class="qstat">
+                  <p class="k">SERVED THIS MONTH</p>
+                  <p class="v">$352.90</p>
+                </div>
+                <div class="qstat">
+                  <p class="k">BUDGET REMAINING</p>
+                  <p class="v">$0.10 <span class="of">of $353.00</span></p>
+                </div>
+                <div class="qstat">
+                  <p class="k">CONCURRENT STREAMS</p>
+                  <p class="v">4</p>
+                </div>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- API keys -->
+        <section class="block" aria-labelledby="keys-h">
+          <div class="block-head">
+            <h2 id="keys-h">API keys</h2>
+            <span class="spacer"></span>
+            <a class="btn btn-small" href="#" data-placeholder>Create key</a>
+          </div>
+          <div class="rows">
+            <div class="row">
+              <div class="row-main">
+                <p class="row-title">agents-main key</p>
+                <p class="row-sub key-mask">sk-sb-••••••••4f2a</p>
+              </div>
+              <div class="row-meta">
+                <p class="row-dates"><span class="k">CREATED</span><br />Dec 30, 2026</p>
+                <p class="row-dates"><span class="k">LAST USED</span><br />Jan 1, 2027</p>
+                <button class="btn btn-small" type="button" data-placeholder>Revoke</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-main">
+                <p class="row-title">night-batch key</p>
+                <p class="row-sub key-mask">sk-sb-••••••••9c1d</p>
+              </div>
+              <div class="row-meta">
+                <p class="row-dates"><span class="k">CREATED</span><br />Jan 1, 2027</p>
+                <p class="row-dates"><span class="k">LAST USED</span><br />Jan 1, 2027</p>
+                <button class="btn btn-small" type="button" data-placeholder>Revoke</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Members -->
+        <section class="block" aria-labelledby="members-h">
+          <div class="block-head">
+            <h2 id="members-h">Members</h2>
+            <span class="spacer"></span>
+            <a class="btn btn-small" href="#" data-placeholder>Invite member</a>
+          </div>
+          <div class="rows">
+            <div class="row">
+              <div class="row-main">
+                <p class="row-title">Sam Ellis</p>
+                <p class="row-sub">sam@example.com</p>
+              </div>
+              <div class="row-meta">
+                <span class="role role-owner">Owner</span>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-main">
+                <p class="row-title">Priya Nair</p>
+                <p class="row-sub">priya@example.com</p>
+              </div>
+              <div class="row-meta">
+                <span class="role">Admin</span>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-main">
+                <p class="row-title">Tom Becker</p>
+                <p class="row-sub">tom@example.com</p>
+              </div>
+              <div class="row-meta">
+                <span class="role">Viewer</span>
+              </div>
+            </div>
+          </div>
+          <p class="block-note">Portal logins are free and unlimited. You only pay per queue.</p>
+        </section>
+      </div>
+    </main>
+
+    <footer class="page-foot">
+      <div class="wrap">
+        <p>Standby portal skeleton · Sample data — not a live account.</p>
+      </div>
+    </footer>
+
+    <div class="toast" role="status" hidden>Not wired up yet — portal skeleton.</div>
+    <script src="portal.js"></script>
+  </body>
+</html>
