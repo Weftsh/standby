@@ -22,12 +22,18 @@ gateway/          the Standby gateway app (Blood)
                     scheduler, gateway-side metering, ledger + unit tests
   persist.blood     durability: append-only event log + snapshots, replay
                     and crash recovery (milestone 2)
+  stripe.blood      Stripe webhook signature verification (HMAC-SHA256,
+                    RFC 4231 known-answer tests) + event extraction
+                    (milestone 3)
   main.blood        async-reactor HTTP layer (client + provider + admin
-                    surfaces)
+                    surfaces, Stripe webhook)
   tools/
     stub_provider.py  canned provider for the smoke test (pull/stream/complete)
+    stripe_fixture.py signed Stripe webhook events for the smoke test
+                      (valid + tampered/stale/wrong-product variants)
     smoke.sh          end-to-end smoke: provision -> submit -> pull ->
-                      stream -> ledger -> kill -9 -> restart recovery
+                      stream -> ledger -> kill -9 -> restart recovery ->
+                      stripe webhook provisioning
     smoke-evidence.log  captured output of the last smoke run
   check.sh          THE verify entry point (see below)
 ```
@@ -80,9 +86,11 @@ gateway/check.sh
    never cost more than 0.95 x net revenue), maintenance whole-job gate,
    floor fairness (max-min), liar-provider metering, idempotent reattach,
    score burn/regen, key-hash known answer + hash-only storage +
-   revocation, recovery-never-double-charges, and the persistence suite
+   revocation, recovery-never-double-charges, the persistence suite
    (f64 round-trip exactness, snapshot round-trip, event replay
-   reproducing live state)
+   reproducing live state), and the Stripe suite (RFC 4231 HMAC
+   known-answer vectors, signature accept/reject/staleness, field
+   extraction, deposit record-once + replay + snapshot round-trip)
 3. `blood build` — produces `gateway/standby_gateway`
 4. `tools/smoke.sh` — boots the real server and asserts, in order: auth
    negatives (no key / bad key / admin-token misuse -> 401), provisioning
@@ -96,7 +104,13 @@ gateway/check.sh
    must be identical, the in-flight job must be queued again (not lost,
    not stuck), and both surviving jobs complete with exactly one ledger
    entry each. A final phase repeats the reboot at a tiny snapshot
-   cadence to exercise the snapshot path end to end.
+   cadence to exercise the snapshot path end to end. Phases 15-19 then
+   exercise the Stripe webhook over real HTTP (signed fixtures from
+   `tools/stripe_fixture.py`): 404 while disabled, one queue + one
+   deposit + one 0600 outbox line per valid deposit, redelivery
+   deduped, tampered/stale/wrong-secret signatures rejected 400,
+   wrong-product and other event types acknowledged-and-ignored, and
+   deposit state surviving another `kill -9`.
 
 Prerequisite: the Blood toolchain (`~/.blood/bin/blood`, v0.0.29) and
 python3 for the stub provider. No other manual steps.
@@ -114,7 +128,9 @@ bounded hold for non-streaming chat completions), `STANDBY_KEEPALIVE_SECS`
 (12, SSE keepalive interval), `STANDBY_TICK_SECS` (60, wall-clock seconds
 per virtual controller hour), `STANDBY_RATIO` (0.55 blended cost ratio),
 `STANDBY_DATA_DIR` (`./data`), `STANDBY_ADMIN_TOKEN` (unset = admin
-surface disabled), `STANDBY_SNAPSHOT_EVERY` (128 events).
+surface disabled), `STANDBY_SNAPSHOT_EVERY` (128 events),
+`STANDBY_STRIPE_WEBHOOK_SECRET` (unset = webhook route disabled),
+`STANDBY_STRIPE_DEPOSIT_PRODUCT` (default `prod_Vv1006Q5ezbk8u`).
 
 ## Provisioning queues and API keys
 
@@ -141,3 +157,48 @@ curl -X POST localhost:8795/admin/queues/acme/revoke \
 ```
 
 Revocation is durable (it is an event) and survives restarts.
+
+## Stripe deposit provisioning (milestone 3)
+
+The landing page sells the $50 founding-queue deposit through a Stripe
+Payment Link. When `STANDBY_STRIPE_WEBHOOK_SECRET` is set, the gateway
+exposes `POST /webhooks/stripe` and turns a paid deposit into a queue
+automatically (without the secret, the route answers 404):
+
+1. **Verify.** The `Stripe-Signature` header is checked with
+   HMAC-SHA256 over `<timestamp>.<raw body>` (any matching `v1` value
+   authenticates, so secret rotation works), compared in constant
+   time, with a 5-minute timestamp tolerance. Bad signature or stale
+   timestamp -> `400`, no state change. (`gateway/stripe.blood`; the
+   HMAC primitive is stdlib `std.crypto.hmac_sha256`, pinned by RFC
+   4231 known-answer tests.)
+2. **Filter.** Only `checkout.session.completed` whose payload names
+   the deposit product (`STANDBY_STRIPE_DEPOSIT_PRODUCT`, default
+   `prod_Vv1006Q5ezbk8u` — matched in session metadata or line-item
+   price) provisions anything. Everything else is acknowledged with
+   `200` and ignored, so Stripe does not retry it.
+3. **Provision + record, idempotently.** One queue is created through
+   the same store path as the admin endpoint (queue id derived from
+   the Stripe event id), and the deposit is recorded — customer email,
+   `amount_total`, currency, the `client_reference_id` angle tag, and
+   the raw `custom_fields` checkout answers — as a single persisted
+   `deposit` event. Processed event ids are persisted with it, so a
+   redelivered event provisions nothing twice and returns `200`
+   (`{"duplicate": true}`), even across restarts.
+
+**Key delivery — DEV mechanism.** The one-time plaintext API key is
+appended as a JSON line to `<STANDBY_DATA_DIR>/outbox.jsonl`, created
+with mode `0600`. That file holds live credentials: read it only as
+the operator, deliver the key to the buyer out of band, and treat the
+file as secret (it is never part of the repo or the event log; at rest
+in the gateway the key is still only its BLAKE2b-512 hash). Email
+delivery replaces the outbox in a later milestone.
+
+**Dashboard registration (once the gateway is deployed at a public
+HTTPS URL — not done yet):** Stripe Dashboard -> Developers ->
+Webhooks -> Add endpoint, URL `https://<gateway host>/webhooks/stripe`,
+event `checkout.session.completed`; then reveal the endpoint's
+signing secret (`whsec_...`) and set it as
+`STANDBY_STRIPE_WEBHOOK_SECRET`. Local development and the smoke test
+use `tools/stripe_fixture.py` with a local test secret only — nothing
+is registered in the live Stripe account.
