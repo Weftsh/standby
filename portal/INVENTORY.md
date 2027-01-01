@@ -12,6 +12,12 @@ price locked 12 months, $50 refundable deposit, ~180 tok/s guaranteed
 floor on DeepSeek V4.1 Flash (1214), 4 concurrent streams per queue,
 solvent budget B = $353.00 per queue-month at the $250 price.
 
+**Customer-language rule (Lundin, 2027-01-01):** the budget is a backend
+solvency mechanism and is NEVER displayed in the customer UI — showing a
+dollar meter against a cap contradicts "unlimited." The throttle is
+expressed to customers only as priority score and speed (burst / floor).
+Served volume is shown as tokens, a usage stat, never dollars.
+
 ## Global (all pages)
 
 - Wordmark: `STANDBY` with the violet lamp dot.
@@ -58,8 +64,8 @@ Queue A:
 | Name | `agents-main` |
 | Status | `Serving` |
 | Model | `deepseek-v4.1-flash` |
-| Served this month | `$186.40` |
-| Budget remaining | `$166.60 of $353.00` |
+| Tokens served this month | `128.4M` |
+| Speed now | `~812 tok/s · burst` |
 | Priority score | `87` |
 | Concurrent streams | `4` |
 
@@ -70,13 +76,16 @@ Queue B:
 | Name | `night-batch` |
 | Status | `At floor` |
 | Model | `deepseek-v4.1-flash` |
-| Served this month | `$352.90` |
-| Budget remaining | `$0.10 of $353.00` |
+| Tokens served this month | `241.7M` |
+| Speed now | `180 tok/s · at floor` |
 | Priority score | `6` |
 | Concurrent streams | `4` |
 
-Consistency check: 186.40 + 166.60 = 353.00; 352.90 + 0.10 = 353.00.
-Queue B's score of 6 (below 10) matches its `At floor` status.
+Consistency check: Queue A's score of 87 matches its burst speed;
+Queue B's score of 6 (below 10) matches its `At floor` status and its
+180 tok/s floor speed. (Internal only, never displayed: at the sample
+served values the backend budgets behind these cards are $186.40 served /
+$166.60 remaining for A and $352.90 / $0.10 for B, against B = $353.00.)
 
 Action: `New queue` (placeholder) — the section's one primary action.
 
