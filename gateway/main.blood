@@ -233,8 +233,13 @@ fn api_key_of(req: str) -> str {
 
 // FNV-1a fingerprint, hex — the reattach key when a client sends no
 // Idempotency-Key (TRD §2.7: reattach by key OR request fingerprint).
+// FNV is DEFINED over wrapping u64 arithmetic: @overflow(wrap) scopes
+// wrapping to this function only (the rest of the build keeps checked
+// arithmetic). Without it the multiply traps on overflow — which is
+// to say, on essentially every real request — and kills the reactor.
+@overflow(wrap)
 fn fingerprint(text: str) -> str {
-    let h: u64 = 1469598103934665603
+    let h: u64 = 14695981039346656037 // canonical FNV-1a 64 offset basis
     for i in 0..text.len() {
         h = (h ^ text.byte(i).to_u64()) * 1099511628211
     }
@@ -1481,4 +1486,28 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
         _ => 1,
     }
     }
+}
+
+// ---------- tests ----------
+
+test "fingerprint: FNV-1a-64 known answers (independent implementation)" {
+    // Regression for the reactor crash found by inference-service e2e
+    // testing: the FNV multiply used checked arithmetic and trapped on
+    // overflow (i.e. on every no-Idempotency-Key chat request), and the
+    // offset basis had a dropped digit. These vectors were computed
+    // with an independent Python implementation of canonical FNV-1a-64
+    // (offset basis 14695981039346656037, prime 1099511628211, wrapping
+    // u64) and are pinned here so either bug fails loudly if it returns.
+    assert fingerprint("") == "cbf29ce484222325"
+    assert fingerprint("a") == "af63dc4c8601ec8c"
+    assert fingerprint("dev|deepseek-flash|hello world") == "15fa1ff07e556579"
+    // 515 bytes: the multiply overflows hundreds of times over this input
+    let long = std.bytes.Bytes.with_capacity(600)
+    long.push_str("q-abc|kimi-pro|")
+    for _ in 0..500 {
+        long.push_byte(120) // 'x'
+    }
+    let long_text = long.to_str() ?? ""
+    assert long_text.len() == 515
+    assert fingerprint(long_text) == "8eedbfe108543f51"
 }
