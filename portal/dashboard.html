@@ -11,14 +11,14 @@
     <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="portal.css" />
   </head>
-  <body>
+  <body data-page="dashboard">
     <header class="site-head">
       <div class="wrap head-in">
         <a class="wordmark" href="../index.html"><span class="lamp" aria-hidden="true"></span>STANDBY</a>
         <nav class="head-nav" aria-label="Portal">
           <a href="dashboard.html" aria-current="page">Dashboard</a>
           <a href="settings.html">Settings</a>
-          <a href="#" data-placeholder>Log out</a>
+          <a href="#" data-logout>Log out</a>
         </nav>
       </div>
     </header>
@@ -27,7 +27,7 @@
       <div class="wrap">
         <div class="page-head">
           <h1>Dashboard</h1>
-          <p class="plan-strip">Founding cohort — $200/mo per queue, locked for 12 months · Standard price $250/mo · 2 queues</p>
+          <p class="plan-strip" id="plan-strip">Loading your queues…</p>
         </div>
 
         <!-- Now serving -->
@@ -35,24 +35,23 @@
           <div class="ticket">
             <div class="ticket-head">
               <span class="lamp" aria-hidden="true"></span>
-              <span class="now">NOW SERVING — <b>QUEUE agents-main</b></span>
-              <span class="sample-tag">SAMPLE</span>
+              <span class="now">NOW SERVING — <b id="ticket-name">…</b></span>
             </div>
             <div class="ticket-body">
               <div class="tstat">
                 <p class="k">BURST SPEED</p>
-                <p class="v">~812 <small>tok/s</small></p>
+                <p class="v"><span id="ticket-burst">—</span> <small>tok/s</small></p>
               </div>
               <div class="tstat floor">
                 <p class="k">FLOOR · GUARANTEED</p>
-                <p class="v">180 <small>tok/s</small></p>
+                <p class="v"><span id="ticket-floor">—</span> <small>tok/s</small></p>
               </div>
               <div class="tstat">
                 <p class="k">MEDIAN WAIT</p>
-                <p class="v">~15 <small>sec</small></p>
+                <p class="v"><span id="ticket-wait">—</span> <small>sec</small></p>
               </div>
             </div>
-            <p class="ticket-foot">Live network status for your queues. Floor is guaranteed — it never drops to zero.</p>
+            <p class="ticket-foot">Live network status for your queues. Floor is guaranteed — it never drops to zero. A dash means there is no live data yet, not a zero.</p>
           </div>
         </section>
 
@@ -61,66 +60,26 @@
           <div class="block-head">
             <h2 id="queues-h">Your queues</h2>
             <span class="spacer"></span>
-            <a class="btn btn-accent btn-small" href="#" data-placeholder>New queue</a>
+            <button class="btn btn-accent btn-small" type="button" id="new-queue-toggle">New queue</button>
           </div>
-          <div class="queue-list">
-            <article class="queue-card">
-              <div class="queue-top">
-                <h3 class="queue-name">agents-main</h3>
-                <span class="pill pill-live">Serving</span>
-              </div>
-              <div class="queue-stats">
-                <div class="qstat">
-                  <p class="k">MODEL</p>
-                  <p class="v mono">deepseek-v4.1-flash</p>
-                </div>
-                <div class="qstat">
-                  <p class="k">PRIORITY SCORE</p>
-                  <p class="v">87</p>
-                </div>
-                <div class="qstat">
-                  <p class="k">TOKENS SERVED THIS MONTH</p>
-                  <p class="v">128.4M</p>
-                </div>
-                <div class="qstat">
-                  <p class="k">SPEED NOW</p>
-                  <p class="v">~812 <span class="of">tok/s · burst</span></p>
-                </div>
-                <div class="qstat">
-                  <p class="k">CONCURRENT STREAMS</p>
-                  <p class="v">4</p>
-                </div>
-              </div>
-            </article>
-
-            <article class="queue-card">
-              <div class="queue-top">
-                <h3 class="queue-name">night-batch</h3>
-                <span class="pill">At floor</span>
-              </div>
-              <div class="queue-stats">
-                <div class="qstat">
-                  <p class="k">MODEL</p>
-                  <p class="v mono">deepseek-v4.1-flash</p>
-                </div>
-                <div class="qstat">
-                  <p class="k">PRIORITY SCORE</p>
-                  <p class="v">6</p>
-                </div>
-                <div class="qstat">
-                  <p class="k">TOKENS SERVED THIS MONTH</p>
-                  <p class="v">241.7M</p>
-                </div>
-                <div class="qstat">
-                  <p class="k">SPEED NOW</p>
-                  <p class="v">180 <span class="of">tok/s · at floor</span></p>
-                </div>
-                <div class="qstat">
-                  <p class="k">CONCURRENT STREAMS</p>
-                  <p class="v">4</p>
-                </div>
-              </div>
-            </article>
+          <div class="inline-form" id="new-queue-form" hidden>
+            <label class="form-label" for="new-queue-name">Queue name
+              <span class="form-hint">Letters, digits, dash, underscore. This is also the queue id your key points at.</span>
+            </label>
+            <div class="form-row">
+              <input class="input" id="new-queue-name" type="text" autocomplete="off" spellcheck="false" placeholder="agents-main" />
+              <button class="btn btn-accent btn-small" type="button" id="new-queue-create">Create queue</button>
+              <button class="btn btn-small" type="button" id="new-queue-cancel">Cancel</button>
+            </div>
+          </div>
+          <div class="key-reveal" id="new-key-reveal" hidden>
+            <p class="k">YOUR NEW API KEY — SHOWN ONCE</p>
+            <p class="key-value" id="new-key-value"></p>
+            <p class="form-hint">Copy it now. For your security it is never stored or shown again — only its fingerprint stays on the server.</p>
+            <button class="btn btn-small" type="button" id="new-key-done">Done</button>
+          </div>
+          <div class="queue-list" id="queue-list">
+            <p class="empty-note">Loading…</p>
           </div>
         </section>
 
@@ -128,70 +87,20 @@
         <section class="block" aria-labelledby="keys-h">
           <div class="block-head">
             <h2 id="keys-h">API keys</h2>
-            <span class="spacer"></span>
-            <a class="btn btn-small" href="#" data-placeholder>Create key</a>
           </div>
-          <div class="rows">
-            <div class="row">
-              <div class="row-main">
-                <p class="row-title">agents-main key</p>
-                <p class="row-sub key-mask">sk-sb-••••••••4f2a</p>
-              </div>
-              <div class="row-meta">
-                <p class="row-dates"><span class="k">CREATED</span><br />Dec 30, 2026</p>
-                <p class="row-dates"><span class="k">LAST USED</span><br />Jan 1, 2027</p>
-                <button class="btn btn-small" type="button" data-placeholder>Revoke</button>
-              </div>
-            </div>
-            <div class="row">
-              <div class="row-main">
-                <p class="row-title">night-batch key</p>
-                <p class="row-sub key-mask">sk-sb-••••••••9c1d</p>
-              </div>
-              <div class="row-meta">
-                <p class="row-dates"><span class="k">CREATED</span><br />Jan 1, 2027</p>
-                <p class="row-dates"><span class="k">LAST USED</span><br />Jan 1, 2027</p>
-                <button class="btn btn-small" type="button" data-placeholder>Revoke</button>
-              </div>
-            </div>
+          <div class="rows" id="key-rows">
+            <p class="empty-note">Loading…</p>
           </div>
+          <p class="block-note">One key per queue. Keys are created with their queue — creating a queue above mints its key.</p>
         </section>
 
         <!-- Members -->
         <section class="block" aria-labelledby="members-h">
           <div class="block-head">
             <h2 id="members-h">Members</h2>
-            <span class="spacer"></span>
-            <a class="btn btn-small" href="#" data-placeholder>Invite member</a>
           </div>
-          <div class="rows">
-            <div class="row">
-              <div class="row-main">
-                <p class="row-title">Sam Ellis</p>
-                <p class="row-sub">sam@example.com</p>
-              </div>
-              <div class="row-meta">
-                <span class="role role-owner">Owner</span>
-              </div>
-            </div>
-            <div class="row">
-              <div class="row-main">
-                <p class="row-title">Priya Nair</p>
-                <p class="row-sub">priya@example.com</p>
-              </div>
-              <div class="row-meta">
-                <span class="role">Admin</span>
-              </div>
-            </div>
-            <div class="row">
-              <div class="row-main">
-                <p class="row-title">Tom Becker</p>
-                <p class="row-sub">tom@example.com</p>
-              </div>
-              <div class="row-meta">
-                <span class="role">Viewer</span>
-              </div>
-            </div>
+          <div class="rows" id="member-rows">
+            <p class="empty-note">Loading…</p>
           </div>
           <p class="block-note">Portal logins are free and unlimited. You only pay per queue.</p>
         </section>
@@ -200,11 +109,11 @@
 
     <footer class="page-foot">
       <div class="wrap">
-        <p>Standby portal skeleton · Sample data — not a live account.</p>
+        <p>Standby portal · Live account data, served by your gateway.</p>
       </div>
     </footer>
 
-    <div class="toast" role="status" hidden>Not wired up yet — portal skeleton.</div>
+    <div class="toast" role="status" hidden></div>
     <script src="portal.js"></script>
   </body>
 </html>

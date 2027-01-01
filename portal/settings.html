@@ -11,14 +11,14 @@
     <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="portal.css" />
   </head>
-  <body>
+  <body data-page="settings">
     <header class="site-head">
       <div class="wrap head-in">
         <a class="wordmark" href="../index.html"><span class="lamp" aria-hidden="true"></span>STANDBY</a>
         <nav class="head-nav" aria-label="Portal">
           <a href="dashboard.html">Dashboard</a>
           <a href="settings.html" aria-current="page">Settings</a>
-          <a href="#" data-placeholder>Log out</a>
+          <a href="#" data-logout>Log out</a>
         </nav>
       </div>
     </header>
@@ -33,25 +33,19 @@
         <section class="block" aria-labelledby="profile-h">
           <div class="block-head">
             <h2 id="profile-h">Profile</h2>
-            <span class="spacer"></span>
-            <a class="btn btn-small" href="#" data-placeholder>Edit profile</a>
           </div>
           <div class="rows">
             <div class="field">
               <p class="k">NAME</p>
-              <p class="v">Sam Ellis</p>
+              <p class="v" id="profile-name">Loading…</p>
             </div>
             <div class="field">
               <p class="k">EMAIL</p>
-              <p class="v">sam@example.com</p>
-            </div>
-            <div class="field">
-              <p class="k">PLAN</p>
-              <p class="v">Founding cohort</p>
+              <p class="v" id="profile-email">Loading…</p>
             </div>
             <div class="field">
               <p class="k">MEMBER SINCE</p>
-              <p class="v">Dec 30, 2026</p>
+              <p class="v" id="profile-since">Loading…</p>
             </div>
           </div>
         </section>
@@ -61,29 +55,10 @@
           <div class="block-head">
             <h2 id="identities-h">Connected identities</h2>
           </div>
-          <div class="rows">
-            <div class="row">
-              <div class="row-main">
-                <p class="row-title">GitHub</p>
-                <p class="row-sub">@samellis</p>
-              </div>
-              <div class="row-meta">
-                <span class="pill pill-live">Connected</span>
-                <button class="btn btn-small" type="button" data-placeholder>Unlink</button>
-              </div>
-            </div>
-            <div class="row">
-              <div class="row-main">
-                <p class="row-title">Google</p>
-                <p class="row-sub">sam@example.com</p>
-              </div>
-              <div class="row-meta">
-                <span class="pill pill-live">Connected</span>
-                <button class="btn btn-small" type="button" data-placeholder>Unlink</button>
-              </div>
-            </div>
+          <div class="rows" id="identity-rows">
+            <p class="empty-note">Loading…</p>
           </div>
-          <p class="block-note">At least one connected identity is required — unlinking the last one is refused.</p>
+          <p class="block-note">You sign in with these providers. Signing in with a new provider whose verified email matches this account links it automatically.</p>
         </section>
 
         <!-- Sessions -->
@@ -91,37 +66,21 @@
           <div class="block-head">
             <h2 id="sessions-h">Sessions</h2>
           </div>
-          <div class="rows">
-            <div class="row">
-              <div class="row-main">
-                <p class="row-title">Chrome on macOS</p>
-                <p class="row-sub">Charlotte, NC · Active now</p>
-              </div>
-              <div class="row-meta">
-                <span class="pill pill-live">This device</span>
-              </div>
-            </div>
-            <div class="row">
-              <div class="row-main">
-                <p class="row-title">Safari on iPhone</p>
-                <p class="row-sub">Charlotte, NC · Last active 2 hours ago</p>
-              </div>
-              <div class="row-meta">
-                <button class="btn btn-small" type="button" data-placeholder>Revoke</button>
-              </div>
-            </div>
+          <div class="rows" id="session-rows">
+            <p class="empty-note">Loading…</p>
           </div>
+          <p class="block-note">Revoking a session signs that device out everywhere. To sign out this device, use Log out.</p>
         </section>
       </div>
     </main>
 
     <footer class="page-foot">
       <div class="wrap">
-        <p>Standby portal skeleton · Sample data — not a live account.</p>
+        <p>Standby portal · Live account data, served by your gateway.</p>
       </div>
     </footer>
 
-    <div class="toast" role="status" hidden>Not wired up yet — portal skeleton.</div>
+    <div class="toast" role="status" hidden></div>
     <script src="portal.js"></script>
   </body>
 </html>

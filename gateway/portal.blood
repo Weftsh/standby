@@ -71,21 +71,24 @@ fn provider_live(p: Provider, now_ns: u64) -> bool {
 
 // Fleet delivered tok/s: the sum of live providers' heartbeat EWMA
 // (telemetry.delivered_tok_s_ewma, inference/provider_agent.py).
-// -1.0 when no provider is live — the API emits null, not 0: zero
-// would claim the fleet is up and delivering nothing.
+// -1.0 when no live provider REPORTS a rate — the API emits null,
+// not 0: a live provider whose heartbeat carries no telemetry has
+// not claimed any delivered rate, and zero would claim the fleet is
+// up and delivering nothing. A provider that reports 0.0 counts:
+// that is a measurement, not an absence.
 fn portal_fleet_burst(s: Store, now_ns: u64) -> f64 {
     let total: f64 = 0.0
-    let any = false
+    let reported = false
     for i in 0..s.providers.len() {
         if provider_live(s.providers[i], now_ns) {
-            any = true
             let v = json_f64(s.providers[i].models, "delivered_tok_s_ewma")
-            if v > 0.0 {
+            if v >= 0.0 {
+                reported = true
                 total += v
             }
         }
     }
-    if !any {
+    if !reported {
         return -1.0
     }
     total
@@ -425,4 +428,27 @@ pub fn handle_portal_api(mut s: Server, mut c: Conn, req: str, now_ns: u64, wall
         return
     }
     respond_error(mut c, "404 Not Found", "unknown portal route")
+}
+
+// ---------- tests ----------
+
+test "portal: fleet burst sums only live providers that report telemetry" {
+    let s = Store.new(DEFAULT_RATIO)
+    let t0: u64 = 100000000000
+    // no providers at all: no burst (the API emits null)
+    assert portal_fleet_burst(s, t0) == -1.0
+    // a live provider whose heartbeat carries NO telemetry has not
+    // reported a rate — still null, never an invented 0
+    store_heartbeat(mut s, "silent", "[\"deepseek-flash\"]", t0)
+    assert portal_fleet_burst(s, t0) == -1.0
+    // a live provider reporting a rate: the burst is that rate
+    store_heartbeat(mut s, "loud", "{\"telemetry\": {\"deepseek-flash\": {\"delivered_tok_s_ewma\": 812.7}}}", t0)
+    let b = portal_fleet_burst(s, t0)
+    assert b > 812.6 && b < 812.8
+    // a reported 0.0 is a measurement: burst is 0, not null
+    let s2 = Store.new(DEFAULT_RATIO)
+    store_heartbeat(mut s2, "idle", "{\"telemetry\": {\"deepseek-flash\": {\"delivered_tok_s_ewma\": 0.0}}}", t0)
+    assert portal_fleet_burst(s2, t0) == 0.0
+    // 16s later every heartbeat is stale: no burst again
+    assert portal_fleet_burst(s, t0 + 16000000000) == -1.0
 }
