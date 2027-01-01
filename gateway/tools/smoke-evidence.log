@@ -57,7 +57,7 @@ data: [DONE]
 {"tick": 0, "queues": 2, "jobs": 3, "ledger_entries": 3, "providers": 1, "worst_cost_fraction": 9.527737677871727e-8}
 == 10. leave one job queued and one in-flight, then kill -9 ==
 {"id": 4, "object": "job", "status": "running", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "value_cents": 0, "result": null}
-server killed (pid was 14597)
+server killed (pid was 15042)
 == 11. restart: state, ledger, keys and revocation all survive ==
 NOTICE:  relation "standby_events" already exists, skipping
 NOTICE:  relation "standby_snapshots" already exists, skipping

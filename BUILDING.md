@@ -14,14 +14,20 @@ docs/             product + technical specs
                     reference code samples the gateway is ported from)
   PHASE0-MODEL.md   Phase 0 cost model and solvency math
   VALIDATION-PLAN.md  demand-validation plan (deposit gate, ad test)
+db/               Postgres, the database of record
+  schema.sql        canonical schema (ADDITIVE: append new sections,
+                    never rewrite history — see the file's header)
+  setup-local.sh    reproducible local setup: install, start, role,
+                    database, schema (idempotent)
 gateway/          the Standby gateway app (Blood)
-  package.blood
+  package.blood     (declares the libpq FFI link)
   config.blood      controller constants + model/price table (TRD §2.4-2.6),
                     API-key hashing (BLAKE2b-512)
   core.blood        job store, queues, two-tranche controller, floor-first
                     scheduler, gateway-side metering, ledger + unit tests
-  persist.blood     durability: append-only event log + snapshots, replay
-                    and crash recovery (milestone 2)
+  pg.blood          libpq via FFI: one connection, PQexec/PQescapeLiteral
+  persist.blood     durability on Postgres: event rows + snapshot rows,
+                    replay and crash recovery (milestones 2 + 2.5)
   main.blood        async-reactor HTTP layer (client + provider + admin
                     surfaces)
   tools/
@@ -32,28 +38,72 @@ gateway/          the Standby gateway app (Blood)
   check.sh          THE verify entry point (see below)
 ```
 
-## Persistence (milestone 2)
+## Database (milestones 2 + 2.5)
 
-State lives in `STANDBY_DATA_DIR` (default `./data`):
+**Postgres is the database of record — the only store.** (Milestone 2
+kept state in a file event log; milestone 2.5 replaced it with
+Postgres behind the same persist interface. There is no fallback: if
+Postgres is unreachable at boot, the gateway refuses to start.)
 
-- `events.log` — append-only log. Every durable mutation (queue created,
-  key revoked, job submitted/pulled/completed, controller tick) appends
-  one tab-separated, backslash-escaped line, fsynced before the
-  mutation's response goes out. Streamed chunks are not events; the
-  completion event carries the final gateway-counted totals and result.
-- `snapshot.txt` — full-state snapshot, written atomically (rename)
-  every `STANDBY_SNAPSHOT_EVERY` events (default 128), after which the
-  log is truncated. Events carry sequence numbers and replay skips
-  anything at or below the snapshot's seq, so a crash between the
-  snapshot and the truncate is harmless. A torn final append (crash
-  mid-write) is dropped on load: only newline-terminated lines replay.
+Local setup, reproducible from scratch:
 
-Boot = load snapshot, replay newer events, then recover: jobs that were
-RUNNING at kill time return to QUEUED with their partial metering
+```sh
+db/setup-local.sh   # installs Postgres if missing, starts the
+                    # cluster, creates role + dev database, applies
+                    # db/schema.sql; safe to re-run any time
+```
+
+Connection is configured by `STANDBY_DATABASE_URL` (libpq conninfo or
+URI). Local default when unset:
+
+```
+postgresql://standby:standby@127.0.0.1:5432/standby
+```
+
+(role `standby` / password `standby`, database `standby` — local dev
+only; the role has CREATEDB so test tooling can make throwaway
+databases.)
+
+Schema lives in `db/schema.sql` and is **additive**: sections are
+appended, existing tables are never rewritten in place. Section 1 is
+the gateway store:
+
+- `standby_events(seq bigint PK, body text)` — one row per durable
+  mutation (queue created, key revoked, job submitted/pulled/
+  completed, controller tick), inserted before the mutation's response
+  goes out. The body is the tab-separated, backslash-escaped event
+  format; streamed chunks are not events — the completion event
+  carries the final gateway-counted totals and result.
+- `standby_snapshots(seq bigint PK, state text)` — full-state
+  snapshot every `STANDBY_SNAPSHOT_EVERY` events (default 128),
+  written with the prune of covered events in one transaction. Events
+  carry sequence numbers and replay skips anything at or below the
+  snapshot's seq, so a crash between snapshot and prune is harmless.
+  The gateway also applies this section's `CREATE TABLE IF NOT
+  EXISTS` at boot, so a fresh empty database just works.
+
+Boot = newest snapshot, replay newer events, then recover: jobs that
+were RUNNING at kill time return to QUEUED with their partial metering
 discarded, so they re-run and are charged exactly once (a ledger entry
 is written only by a completion event, which a killed job never
 emitted). Completed jobs, queue accounts, budgets, served totals, key
 hashes and revocations all survive a restart bit-identically.
+
+One connection per gateway process (the reactor is single-threaded,
+so it is never contended). Inspecting the database:
+
+```sh
+PGPASSWORD=standby psql -h 127.0.0.1 -U standby -d standby
+standby=> SELECT seq, left(body, 60) FROM standby_events ORDER BY seq;
+standby=> SELECT seq, length(state) FROM standby_snapshots;
+```
+
+`gateway/check.sh` uses two throwaway databases, dropped and
+recreated on every run: `standby_test` (the `blood test` Postgres
+integration test runs against it, with `STANDBY_REQUIRE_DB=1` so a
+missing database fails instead of skipping) and `standby_smoke` (the
+smoke test's database; smoke asserts snapshot rows and event pruning
+directly in SQL).
 
 ## The rule: fix it twice
 
@@ -75,16 +125,20 @@ One entry point runs everything, in order, and fails loudly:
 gateway/check.sh
 ```
 
-1. `blood check` — type + ownership + linear-resource checking
-2. `blood test` — the full unit suite: solvency bound (a flooding queue can
+1. local Postgres — `db/setup-local.sh` ensures Postgres is installed
+   and running, then `standby_test` is dropped, recreated, and given
+   `db/schema.sql` (the smoke test does the same for `standby_smoke`)
+2. `blood check` — type + ownership + linear-resource checking
+3. `blood test` — the full unit suite: solvency bound (a flooding queue can
    never cost more than 0.95 x net revenue), maintenance whole-job gate,
    floor fairness (max-min), liar-provider metering, idempotent reattach,
    score burn/regen, key-hash known answer + hash-only storage +
-   revocation, recovery-never-double-charges, and the persistence suite
+   revocation, recovery-never-double-charges, the persistence suite
    (f64 round-trip exactness, snapshot round-trip, event replay
-   reproducing live state)
-3. `blood build` — produces `gateway/standby_gateway`
-4. `tools/smoke.sh` — boots the real server and asserts, in order: auth
+   reproducing live state), and the Postgres integration test
+   (append + snapshot + reload against `standby_test`)
+4. `blood build` — produces `gateway/standby_gateway`
+5. `tools/smoke.sh` — boots the real server (on Postgres) and asserts, in order: auth
    negatives (no key / bad key / admin-token misuse -> 401), provisioning
    through the admin endpoint, the milestone-1 round trip (bounded-hold
    429 + Retry-After, provider pull/stream with gateway-side counting,
@@ -96,10 +150,11 @@ gateway/check.sh
    must be identical, the in-flight job must be queued again (not lost,
    not stuck), and both surviving jobs complete with exactly one ledger
    entry each. A final phase repeats the reboot at a tiny snapshot
-   cadence to exercise the snapshot path end to end.
+   cadence and asserts the snapshot row and event pruning in SQL.
 
 Prerequisite: the Blood toolchain (`~/.blood/bin/blood`, v0.0.29) and
-python3 for the stub provider. No other manual steps.
+python3 for the stub provider. Postgres is handled by step 1. No other
+manual steps.
 
 ## Running the gateway locally
 
@@ -113,8 +168,8 @@ Environment knobs: `STANDBY_PORT` (8795), `STANDBY_HOLD_SECS` (240,
 bounded hold for non-streaming chat completions), `STANDBY_KEEPALIVE_SECS`
 (12, SSE keepalive interval), `STANDBY_TICK_SECS` (60, wall-clock seconds
 per virtual controller hour), `STANDBY_RATIO` (0.55 blended cost ratio),
-`STANDBY_DATA_DIR` (`./data`), `STANDBY_ADMIN_TOKEN` (unset = admin
-surface disabled), `STANDBY_SNAPSHOT_EVERY` (128 events).
+`STANDBY_DATABASE_URL` (local default above), `STANDBY_ADMIN_TOKEN`
+(unset = admin surface disabled), `STANDBY_SNAPSHOT_EVERY` (128 events).
 
 ## Provisioning queues and API keys
 
@@ -128,8 +183,8 @@ curl -X POST localhost:8795/admin/queues \
 ```
 
 The plaintext key is returned **once**, in that response. The gateway
-stores only its BLAKE2b-512 hash (in memory, the event log, and
-snapshots — the key itself is never written anywhere). Clients send it
+stores only its BLAKE2b-512 hash (in memory and in the Postgres
+event/snapshot store — the key itself is never written anywhere). Clients send it
 as `Authorization: Bearer <key>` (or `X-Api-Key`); each key maps to
 exactly one queue, and one queue's key cannot read another queue's jobs
 (404). Unknown or revoked keys get 401. Revoke with:
