@@ -24,7 +24,7 @@ namespace standby_gateway
 
 // Field values are escaped so arbitrary prompt/result text survives a
 // tab-separated, one-event-per-line format: \\, \t, \n, \r.
-fn esc(s: str) -> str {
+pub fn esc(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len() + 8)
     for i in 0..s.len() {
         let c = s.byte(i)
@@ -43,7 +43,7 @@ fn esc(s: str) -> str {
     out.to_str() ?? ""
 }
 
-fn unesc(s: str) -> str {
+pub fn unesc(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     let i: u64 = 0
     while i < s.len() {
@@ -68,7 +68,7 @@ fn unesc(s: str) -> str {
     out.to_str() ?? ""
 }
 
-fn split_on(s: str, sep: u8) -> Vec<str> {
+pub fn split_on(s: str, sep: u8) -> Vec<str> {
     let v = Vec.new<str>()
     let start: u64 = 0
     for i in 0..s.len() {
@@ -81,21 +81,21 @@ fn split_on(s: str, sep: u8) -> Vec<str> {
     v
 }
 
-fn f_u64(f: Vec<str>, i: u64) -> u64 {
+pub fn f_u64(f: Vec<str>, i: u64) -> u64 {
     if i < f.len() { std.num.parse_u64(f[i]) ?? 0 } else { 0 }
 }
 
-fn f_f64(f: Vec<str>, i: u64) -> f64 {
+pub fn f_f64(f: Vec<str>, i: u64) -> f64 {
     if i < f.len() { std.num.parse_f64(f[i]) ?? 0.0 } else { 0.0 }
 }
 
 // Escaped string field (unescaped on read).
-fn f_str(f: Vec<str>, i: u64) -> str {
+pub fn f_str(f: Vec<str>, i: u64) -> str {
     if i < f.len() { unesc(f[i]) } else { "".clone() }
 }
 
 // Raw field (numbers, kinds, hex hashes — never escaped at write time).
-fn f_raw(f: Vec<str>, i: u64) -> str {
+pub fn f_raw(f: Vec<str>, i: u64) -> str {
     if i < f.len() { f[i].clone() } else { "".clone() }
 }
 
@@ -147,6 +147,9 @@ pub fn store_apply_event(mut s: Store, line: str) -> u64 {
         let _ = store_replay_complete(mut s, f_u64(f, 2), f_u64(f, 3), f_str(f, 5), f_u64(f, 4))
     } else if kind == "tick" {
         store_tick(mut s)
+    } else if oauth_apply_event(mut s, f) {
+        // OAuth kinds (user / identity / session / session_touch /
+        // session_end / member) live in oauth.blood.
     } else {
         return 0
     }
@@ -162,6 +165,8 @@ pub fn snapshot_text(s: Store, seq: u64) -> str {
     out.push_str("ratio\t${s.ratio}\n")
     out.push_str("tick\t${s.tick}\n")
     out.push_str("next\t${s.next_id}\n")
+    out.push_str("next_user\t${s.next_user_id}\n")
+    out.push_str("next_session\t${s.next_session_id}\n")
     for qi in 0..s.queues.len() {
         let q = s.queues[qi]
         let rev: u64 = if q.revoked { 1 } else { 0 }
@@ -190,6 +195,7 @@ pub fn snapshot_text(s: Store, seq: u64) -> str {
         let p = s.providers[pi]
         out.push_str("provider\t${esc(p.id)}\t${p.last_seen_ns}\t${esc(p.models)}\n")
     }
+    oauth_snapshot_push(s, mut out)
     out.push_str("end\n")
     out.to_str() ?? ""
 }
@@ -290,6 +296,10 @@ pub fn parse_snapshot(text: str) -> LoadedStore {
             s.reports.push(ReportTotal { provider_id: f_str(f, 1), reported: f_u64(f, 2) })
         } else if kind == "provider" {
             s.providers.push(Provider { id: f_str(f, 1), models: f_str(f, 3), last_seen_ns: f_u64(f, 2) })
+        } else {
+            // OAuth lines (user / identity / session / member /
+            // next_user / next_session) live in oauth.blood.
+            let _ = oauth_parse_snapshot_line(mut s, f)
         }
     }
     LoadedStore { store: s, seq: seq, ok: true, found: true }

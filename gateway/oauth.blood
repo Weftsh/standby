@@ -1,0 +1,1024 @@
+namespace standby_gateway
+
+// OAuth portal login (milestone 3, track A) — spec: docs/OAUTH-DESIGN.md.
+//
+// This is the HUMAN auth layer. It never mixes with machine auth:
+// session cookies authorize portal routes only, queue API keys
+// authorize /v1/* only, and neither is accepted in place of the other.
+//
+// Storage: users / identities / sessions / memberships live on the
+// Store (core.blood) and are persisted through the persist.blood event
+// interface (kinds: user, identity, session, session_touch,
+// session_end, member) plus snapshot lines with the same field layout.
+//
+// POSTGRES-SWAP points: when the Postgres backend lands on main, the
+// Store vecs below become the tables in db/oauth-schema.sql. The swap
+// surface is exactly: the oauth_apply_* / oauth_parse_snapshot_line
+// functions (row materialization), the snapshot push, and the lookups
+// (oauth_user_by_email, oauth_identity_index, oauth_session_index),
+// which become SELECTs. The flow, PKCE, session and linking logic is
+// storage-independent and does not change.
+//
+// Provider HTTP calls are PLAIN http:// only on this branch: the mock
+// provider (tools/mock_oauth.py) proves the flow locally. HTTPS-SWAP:
+// real GitHub/Google endpoints are https — production terminates TLS
+// via the stdlib's tls.awslc stack in the egress path; that swap is in
+// http_request() below and nowhere else. The calls also run inline in
+// the reactor (they are short and local in every test); a production
+// build moves them behind the provider egress worker so a slow
+// provider can never stall the connection loop.
+
+// ---------- data model (mirrors db/oauth-schema.sql) ----------
+
+pub struct User {
+    id: u64,
+    email: str, // "" = no VERIFIED email on file (never an unverified claim)
+    display_name: str,
+    created_ns: u64, // wall-clock ns
+}
+
+pub struct OAuthIdentity {
+    user_id: u64,
+    provider: str, // "github" | "google"
+    subject: str, // the provider's stable user id — the identity key, never email
+    email_at_provider: str,
+}
+
+pub struct Session {
+    id: u64,
+    user_id: u64,
+    token_hash: str, // hex BLAKE2b-512 of the token; the token itself is never stored
+    created_ns: u64,
+    expires_ns: u64,
+    last_seen_ns: u64,
+}
+
+pub struct QueueMember {
+    queue_id: str,
+    user_id: u64,
+    role: str, // "owner" | "admin" | "viewer"
+}
+
+pub const SESSION_TTL_NS: u64 = 2592000000000000 // 30 days
+pub const SESSION_TOUCH_NS: u64 = 3600000000000 // sliding refresh at most hourly
+pub const FLOW_TTL_NS: u64 = 600000000000 // state cookie lifetime: 10 minutes
+
+// ---------- providers ----------
+
+pub struct OAuthProvider {
+    name: str,
+    authorize_url: str,
+    token_url: str,
+    userinfo_url: str,
+    client_id: str,
+    client_secret: str,
+    scope: str,
+}
+
+pub fn oauth_github(client_id: str, client_secret: str) -> OAuthProvider {
+    OAuthProvider {
+        name: "github",
+        authorize_url: "https://github.com/login/oauth/authorize",
+        token_url: "https://github.com/login/oauth/access_token",
+        userinfo_url: "https://api.github.com/user",
+        client_id: client_id.clone(),
+        client_secret: client_secret.clone(),
+        scope: "read:user user:email",
+    }
+}
+
+pub fn oauth_google(client_id: str, client_secret: str) -> OAuthProvider {
+    OAuthProvider {
+        name: "google",
+        authorize_url: "https://accounts.google.com/o/oauth2/v2/auth",
+        token_url: "https://oauth2.googleapis.com/token",
+        userinfo_url: "https://openidconnect.googleapis.com/v1/userinfo",
+        client_id: client_id.clone(),
+        client_secret: client_secret.clone(),
+        scope: "openid email profile",
+    }
+}
+
+// A provider with no client id is not configured: its routes 404.
+pub fn oauth_provider_enabled(p: OAuthProvider) -> bool {
+    p.client_id.len() > 0
+}
+
+// ---------- PKCE + encoding ----------
+
+// RFC 7636 S256: challenge = base64url-no-pad(SHA-256(verifier)).
+pub fn pkce_challenge(verifier: str) -> str {
+    std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)
+}
+
+fn b64url_random(n: u64) -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(n) ?? Vec.new<u8>()
+    std.enc.base64_str(raw, .UrlNoPad)
+}
+
+fn hex_random(n: u64) -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(n) ?? Vec.new<u8>()
+    hex_encode(raw)
+}
+
+fn url_enc(s: str) -> str {
+    std.enc.percent_encode(s, .Component)
+}
+
+fn form_enc(s: str) -> str {
+    std.enc.percent_encode(s, .Form)
+}
+
+// ---------- in-flight flows (ephemeral: server memory only) ----------
+
+// One row per /auth/{provider}/start. Never persisted: a flow lives
+// for FLOW_TTL_NS and dies with the process, which is fine — the user
+// just starts again.
+pub struct OAuthFlow {
+    state: str,
+    provider: str,
+    verifier: str,
+    created_ns: u64,
+}
+
+pub fn oauth_flow_new(provider: str, now_ns: u64) -> OAuthFlow needs { std.sys.Random } {
+    OAuthFlow {
+        state: hex_random(32),
+        provider: provider.clone(),
+        verifier: b64url_random(32),
+        created_ns: now_ns,
+    }
+}
+
+pub fn oauth_flow_expired(f: OAuthFlow, now_ns: u64) -> bool {
+    now_ns < f.created_ns || now_ns - f.created_ns > FLOW_TTL_NS
+}
+
+pub fn oauth_authorize_url(p: OAuthProvider, redirect_uri: str, f: OAuthFlow) -> str {
+    let challenge = pkce_challenge(f.verifier)
+    "${p.authorize_url}?response_type=code&client_id=${url_enc(p.client_id)}&redirect_uri=${url_enc(redirect_uri)}&scope=${url_enc(p.scope)}&state=${url_enc(f.state)}&code_challenge=${challenge}&code_challenge_method=S256"
+}
+
+// ---------- minimal JSON extraction (oauth-local copy of main's) ----------
+
+fn ojson_str(body: str, key: str) -> str {
+    let pat = "\"${key}\""
+    let at = body.find(pat) ?? std.u64.MAX
+    if at == std.u64.MAX {
+        return ""
+    }
+    let rest = body[at + pat.len()..body.len()]
+    let colon = rest.find(":") ?? std.u64.MAX
+    if colon == std.u64.MAX {
+        return ""
+    }
+    let v = rest[colon + 1..rest.len()].trim()
+    if v.len() == 0 || v.byte(0) != 34 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    let i: u64 = 1
+    while i < v.len() {
+        let c = v.byte(i)
+        if c == 92 && i + 1 < v.len() {
+            let n = v.byte(i + 1)
+            if n == 110 {
+                out.push_byte(10)
+            } else if n == 116 {
+                out.push_byte(9)
+            } else if n == 114 {
+                out.push_byte(13)
+            } else {
+                out.push_byte(n)
+            }
+            i += 2
+        } else if c == 34 {
+            break
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn ojson_u64(body: str, key: str) -> u64 {
+    let pat = "\"${key}\""
+    let at = body.find(pat) ?? std.u64.MAX
+    if at == std.u64.MAX {
+        return 0
+    }
+    let rest = body[at + pat.len()..body.len()]
+    let colon = rest.find(":") ?? std.u64.MAX
+    if colon == std.u64.MAX {
+        return 0
+    }
+    let v = rest[colon + 1..rest.len()].trim()
+    let digits: u64 = 0
+    while digits < v.len() && v.byte(digits) >= 48 && v.byte(digits) <= 57 {
+        digits += 1
+    }
+    if digits == 0 {
+        return 0
+    }
+    std.num.parse_u64(v[0..digits]) ?? 0
+}
+
+fn ojson_true(body: str, key: str) -> bool {
+    let pat = "\"${key}\""
+    let at = body.find(pat) ?? std.u64.MAX
+    if at == std.u64.MAX {
+        return false
+    }
+    let rest = body[at + pat.len()..body.len()]
+    let colon = rest.find(":") ?? std.u64.MAX
+    if colon == std.u64.MAX {
+        return false
+    }
+    rest[colon + 1..rest.len()].trim().starts_with("true")
+}
+
+fn ojson_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34 {
+            out.push_str("\\\"")
+        } else if c == 92 {
+            out.push_str("\\\\")
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else if c == 9 {
+            out.push_str("\\t")
+        } else if c < 32 {
+            out.push_byte(32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// ---------- lookups (POSTGRES-SWAP: these become SELECTs) ----------
+
+pub fn oauth_user_index(s: Store, user_id: u64) -> u64 {
+    for i in 0..s.users.len() {
+        if s.users[i].id == user_id {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+pub fn oauth_user_by_email(s: Store, email: str) -> u64 {
+    if email.len() == 0 {
+        return std.u64.MAX
+    }
+    for i in 0..s.users.len() {
+        if s.users[i].email == email {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+pub fn oauth_identity_index(s: Store, provider: str, subject: str) -> u64 {
+    for i in 0..s.identities.len() {
+        if s.identities[i].provider == provider && s.identities[i].subject == subject {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+pub fn oauth_session_index(s: Store, token_hash: str) -> u64 {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].token_hash == token_hash {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+fn oauth_session_index_by_id(s: Store, session_id: u64) -> u64 {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].id == session_id {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+// ---------- event bodies (persist_note prepends the seq) ----------
+
+pub fn ev_user_body(u: User) -> str {
+    "user\t${u.id}\t${esc(u.email)}\t${esc(u.display_name)}\t${u.created_ns}"
+}
+
+pub fn ev_identity_body(x: OAuthIdentity) -> str {
+    "identity\t${x.user_id}\t${esc(x.provider)}\t${esc(x.subject)}\t${esc(x.email_at_provider)}"
+}
+
+pub fn ev_session_body(x: Session) -> str {
+    "session\t${x.id}\t${x.user_id}\t${x.token_hash}\t${x.created_ns}\t${x.expires_ns}\t${x.last_seen_ns}"
+}
+
+pub fn ev_session_touch_body(session_id: u64, expires_ns: u64, last_seen_ns: u64) -> str {
+    "session_touch\t${session_id}\t${expires_ns}\t${last_seen_ns}"
+}
+
+pub fn ev_session_end_body(session_id: u64) -> str {
+    "session_end\t${session_id}"
+}
+
+pub fn ev_member_body(m: QueueMember) -> str {
+    "member\t${esc(m.queue_id)}\t${m.user_id}\t${esc(m.role)}"
+}
+
+// ---------- event / snapshot application (POSTGRES-SWAP surface) ----------
+
+fn oauth_apply_user(mut s: Store, f: Vec<str>, base: u64) {
+    let id = f_u64(f, base)
+    s.users.push(User {
+        id: id,
+        email: f_str(f, base + 1),
+        display_name: f_str(f, base + 2),
+        created_ns: f_u64(f, base + 3),
+    })
+    if id > s.next_user_id {
+        s.next_user_id = id
+    }
+}
+
+fn oauth_apply_identity(mut s: Store, f: Vec<str>, base: u64) {
+    s.identities.push(OAuthIdentity {
+        user_id: f_u64(f, base),
+        provider: f_str(f, base + 1),
+        subject: f_str(f, base + 2),
+        email_at_provider: f_str(f, base + 3),
+    })
+}
+
+fn oauth_apply_session(mut s: Store, f: Vec<str>, base: u64) {
+    let id = f_u64(f, base)
+    s.sessions.push(Session {
+        id: id,
+        user_id: f_u64(f, base + 1),
+        token_hash: f_raw(f, base + 2),
+        created_ns: f_u64(f, base + 3),
+        expires_ns: f_u64(f, base + 4),
+        last_seen_ns: f_u64(f, base + 5),
+    })
+    if id > s.next_session_id {
+        s.next_session_id = id
+    }
+}
+
+fn oauth_apply_session_end(mut s: Store, session_id: u64) {
+    let si = oauth_session_index_by_id(s, session_id)
+    if si != std.u64.MAX {
+        let _ = try {
+            s.sessions.swap_remove(si)?
+            true
+        } catch {
+            _ => false,
+        }
+    }
+}
+
+fn oauth_apply_member(mut s: Store, queue_id: str, user_id: u64, role: str) {
+    for i in 0..s.members.len() {
+        if s.members[i].queue_id == queue_id && s.members[i].user_id == user_id {
+            s.members[i].role = role.clone()
+            return
+        }
+    }
+    s.members.push(QueueMember { queue_id: queue_id.clone(), user_id: user_id, role: role.clone() })
+}
+
+// store_apply_event (persist.blood) routes OAuth kinds here.
+// Field layout: f[0]=seq, f[1]=kind, data from f[2].
+pub fn oauth_apply_event(mut s: Store, f: Vec<str>) -> bool {
+    if f.len() < 2 {
+        return false
+    }
+    let kind = f[1]
+    if kind == "user" {
+        oauth_apply_user(mut s, f, 2)
+    } else if kind == "identity" {
+        oauth_apply_identity(mut s, f, 2)
+    } else if kind == "session" {
+        oauth_apply_session(mut s, f, 2)
+    } else if kind == "session_touch" {
+        let si = oauth_session_index_by_id(s, f_u64(f, 2))
+        if si != std.u64.MAX {
+            s.sessions[si].expires_ns = f_u64(f, 3)
+            s.sessions[si].last_seen_ns = f_u64(f, 4)
+        }
+    } else if kind == "session_end" {
+        oauth_apply_session_end(mut s, f_u64(f, 2))
+    } else if kind == "member" {
+        oauth_apply_member(mut s, f_str(f, 2), f_u64(f, 3), f_str(f, 4))
+    } else {
+        return false
+    }
+    true
+}
+
+// Snapshot lines use the same field layout as event bodies, with the
+// kind in f[0] and data from f[1]. persist.blood routes unrecognized
+// kinds here.
+pub fn oauth_parse_snapshot_line(mut s: Store, f: Vec<str>) -> bool {
+    if f.len() == 0 {
+        return false
+    }
+    let kind = f[0]
+    if kind == "next_user" {
+        s.next_user_id = f_u64(f, 1)
+    } else if kind == "next_session" {
+        s.next_session_id = f_u64(f, 1)
+    } else if kind == "user" {
+        oauth_apply_user(mut s, f, 1)
+    } else if kind == "identity" {
+        oauth_apply_identity(mut s, f, 1)
+    } else if kind == "session" {
+        oauth_apply_session(mut s, f, 1)
+    } else if kind == "member" {
+        oauth_apply_member(mut s, f_str(f, 1), f_u64(f, 2), f_str(f, 3))
+    } else {
+        return false
+    }
+    true
+}
+
+pub fn oauth_snapshot_push(s: Store, mut out: std.bytes.Bytes) {
+    for i in 0..s.users.len() {
+        let u = s.users[i]
+        out.push_str("user\t${u.id}\t${esc(u.email)}\t${esc(u.display_name)}\t${u.created_ns}\n")
+    }
+    for i in 0..s.identities.len() {
+        let x = s.identities[i]
+        out.push_str("identity\t${x.user_id}\t${esc(x.provider)}\t${esc(x.subject)}\t${esc(x.email_at_provider)}\n")
+    }
+    for i in 0..s.sessions.len() {
+        let x = s.sessions[i]
+        out.push_str("session\t${x.id}\t${x.user_id}\t${x.token_hash}\t${x.created_ns}\t${x.expires_ns}\t${x.last_seen_ns}\n")
+    }
+    for i in 0..s.members.len() {
+        let m = s.members[i]
+        out.push_str("member\t${esc(m.queue_id)}\t${m.user_id}\t${esc(m.role)}\n")
+    }
+}
+
+// ---------- identity resolution & sessions ----------
+
+// What a provider asserted about the person, normalized from userinfo.
+pub struct ProviderIdentity {
+    subject: str,
+    email: str,
+    email_verified: bool,
+    display_name: str,
+}
+
+pub struct LoginResult {
+    user_id: u64,
+    session_token: str, // plaintext, shown once — only its hash is stored
+    events: Vec<str>, // event bodies the caller must persist, in order
+}
+
+// Resolve a provider login to a Standby user and open a session.
+// Resolution order (OAUTH-DESIGN.md): known (provider, subject) first;
+// then a VERIFIED email match links the new identity to that user;
+// otherwise a fresh user is created. An unverified email is never
+// stored on the user and never causes a link.
+pub fn oauth_login(mut s: Store, provider: str, ident: ProviderIdentity, now_ns: u64) -> LoginResult needs { std.sys.Random } {
+    oauth_login_with_token(mut s, provider, ident, now_ns, hex_random(32))
+}
+
+// The pure core: the session token is supplied by the caller, which
+// keeps identity/session logic deterministic and unit-testable (the
+// wrapper above generates the 256-bit token from the CSPRNG).
+pub fn oauth_login_with_token(mut s: Store, provider: str, ident: ProviderIdentity, now_ns: u64, token: str) -> LoginResult {
+    let events = Vec.new<str>()
+    let user_id: u64 = std.u64.MAX
+    let ii = oauth_identity_index(s, provider, ident.subject)
+    if ii != std.u64.MAX {
+        user_id = s.identities[ii].user_id
+    }
+    if user_id == std.u64.MAX {
+        if ident.email_verified && ident.email.len() > 0 {
+            let ui = oauth_user_by_email(s, ident.email)
+            if ui != std.u64.MAX {
+                user_id = s.users[ui].id
+            }
+        }
+        if user_id == std.u64.MAX {
+            s.next_user_id += 1
+            user_id = s.next_user_id
+            let u = User {
+                id: user_id,
+                email: if ident.email_verified { ident.email.clone() } else { "".clone() },
+                display_name: ident.display_name.clone(),
+                created_ns: now_ns,
+            }
+            events.push(ev_user_body(u))
+            s.users.push(u)
+        }
+        let x = OAuthIdentity {
+            user_id: user_id,
+            provider: provider.clone(),
+            subject: ident.subject.clone(),
+            email_at_provider: ident.email.clone(),
+        }
+        events.push(ev_identity_body(x))
+        s.identities.push(x)
+    }
+    s.next_session_id += 1
+    let sess = Session {
+        id: s.next_session_id,
+        user_id: user_id,
+        token_hash: hash_api_key(token.clone()),
+        created_ns: now_ns,
+        expires_ns: now_ns + SESSION_TTL_NS,
+        last_seen_ns: now_ns,
+    }
+    events.push(ev_session_body(sess))
+    s.sessions.push(sess)
+    LoginResult { user_id: user_id, session_token: token.clone(), events: events }
+}
+
+pub struct SessionResult {
+    user_id: u64, // std.u64.MAX = no live session for this token
+    events: Vec<str>, // touch / purge events the caller must persist
+}
+
+// Validate a session token at wall-time now_ns. Expired sessions are
+// purged (session_end event); live ones slide their expiry forward at
+// most once per SESSION_TOUCH_NS (session_touch event).
+pub fn oauth_check_session(mut s: Store, token: str, now_ns: u64) -> SessionResult {
+    if token.len() == 0 {
+        return SessionResult { user_id: std.u64.MAX, events: Vec.new<str>() }
+    }
+    let si = oauth_session_index(s, hash_api_key(token))
+    if si == std.u64.MAX {
+        return SessionResult { user_id: std.u64.MAX, events: Vec.new<str>() }
+    }
+    let events = Vec.new<str>()
+    let sess_id = s.sessions[si].id
+    let sess_user = s.sessions[si].user_id
+    let sess_expires = s.sessions[si].expires_ns
+    let sess_seen = s.sessions[si].last_seen_ns
+    if now_ns >= sess_expires {
+        oauth_apply_session_end(mut s, sess_id)
+        events.push(ev_session_end_body(sess_id))
+        return SessionResult { user_id: std.u64.MAX, events: events }
+    }
+    if now_ns - sess_seen >= SESSION_TOUCH_NS {
+        s.sessions[si].last_seen_ns = now_ns
+        s.sessions[si].expires_ns = now_ns + SESSION_TTL_NS
+        events.push(ev_session_touch_body(sess_id, now_ns + SESSION_TTL_NS, now_ns))
+    }
+    SessionResult { user_id: sess_user, events: events }
+}
+
+// Revoke the session a token belongs to (logout). Returns the event
+// body to persist, or "" if the token had no live session.
+pub fn oauth_logout(mut s: Store, token: str) -> str {
+    if token.len() == 0 {
+        return ""
+    }
+    let si = oauth_session_index(s, hash_api_key(token))
+    if si == std.u64.MAX {
+        return ""
+    }
+    let id = s.sessions[si].id
+    oauth_apply_session_end(mut s, id)
+    ev_session_end_body(id)
+}
+
+// ---------- memberships ----------
+
+// Set (or change) a user's role on a queue. Returns the event body.
+pub fn oauth_add_member(mut s: Store, queue_id: str, user_id: u64, role: str) -> str {
+    oauth_apply_member(mut s, queue_id, user_id, role)
+    ev_member_body(QueueMember { queue_id: queue_id.clone(), user_id: user_id, role: role.clone() })
+}
+
+pub fn oauth_member_role(s: Store, queue_id: str, user_id: u64) -> str {
+    for i in 0..s.members.len() {
+        if s.members[i].queue_id == queue_id && s.members[i].user_id == user_id {
+            return s.members[i].role.clone()
+        }
+    }
+    ""
+}
+
+// GET /portal/me payload: the signed-in user, their identities, and
+// their queue memberships. "" if the user does not exist.
+pub fn oauth_user_json(s: Store, user_id: u64) -> str {
+    let ui = oauth_user_index(s, user_id)
+    if ui == std.u64.MAX {
+        return ""
+    }
+    let u = s.users[ui]
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"user\": {\"id\": ${u.id}, \"email\": \"${ojson_escape(u.email)}\", \"display_name\": \"${ojson_escape(u.display_name)}\"}, \"identities\": [")
+    let first = true
+    for i in 0..s.identities.len() {
+        if s.identities[i].user_id == user_id {
+            if !first {
+                out.push_str(", ")
+            }
+            first = false
+            out.push_str("{\"provider\": \"${ojson_escape(s.identities[i].provider)}\", \"subject\": \"${ojson_escape(s.identities[i].subject)}\"}")
+        }
+    }
+    out.push_str("], \"queues\": [")
+    let firstq = true
+    for i in 0..s.members.len() {
+        if s.members[i].user_id == user_id {
+            if !firstq {
+                out.push_str(", ")
+            }
+            firstq = false
+            out.push_str("{\"queue\": \"${ojson_escape(s.members[i].queue_id)}\", \"role\": \"${ojson_escape(s.members[i].role)}\"}")
+        }
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+// ---------- provider HTTP (token exchange + userinfo) ----------
+
+pub struct HttpResult {
+    ok: bool,
+    status: u64,
+    body: str,
+    error: str,
+}
+
+fn http_fail(error: str) -> HttpResult {
+    HttpResult { ok: false, status: 0, body: "", error: error.clone() }
+}
+
+struct UrlParts {
+    host: str,
+    port: u16,
+    path: str,
+}
+
+fn parse_http_url(url: str) -> UrlParts {
+    let bad = UrlParts { host: "", port: 0, path: "" }
+    if !url.starts_with("http://") {
+        return bad
+    }
+    let rest = url[7..url.len()]
+    let slash = rest.find("/") ?? std.u64.MAX
+    let authority = if slash == std.u64.MAX { rest.clone() } else { rest[0..slash].clone() }
+    let path = if slash == std.u64.MAX { "/".clone() } else { rest[slash..rest.len()].clone() }
+    let colon = authority.find(":") ?? std.u64.MAX
+    if colon == std.u64.MAX {
+        return UrlParts { host: authority, port: 80, path: path }
+    }
+    let port = std.num.parse_u64(authority[colon + 1..authority.len()]) ?? 0
+    UrlParts { host: authority[0..colon].clone(), port: port.to_u16(), path: path }
+}
+
+fn parse_ipv4_bits(host: str) -> u64 {
+    // dotted-quad -> (a<<24)|(b<<16)|(c<<8)|d in the low 32 bits; MAX if not an IPv4 literal
+    let parts = split_on(host, 46)
+    if parts.len() != 4 {
+        return std.u64.MAX
+    }
+    let bits: u64 = 0
+    for i in 0..4 {
+        if parts[i].len() == 0 || parts[i].len() > 3 {
+            return std.u64.MAX
+        }
+        let v = std.num.parse_u64(parts[i]) ?? 256
+        if v > 255 {
+            return std.u64.MAX
+        }
+        bits = (bits << 8) | v
+    }
+    bits
+}
+
+fn resolve_ipv4(host: str) -> std.sys.Ipv4Addr needs { std.sys.Dns } {
+    if host == "localhost" {
+        return std.sys.Ipv4Addr.LOCALHOST
+    }
+    let bits = parse_ipv4_bits(host)
+    if bits != std.u64.MAX {
+        return std.sys.Ipv4Addr.from_bits(bits.to_u32())
+    }
+    let addrs = std.sys.Dns.resolve(host) ?? Vec.new<str>()
+    for i in 0..addrs.len() {
+        let b = parse_ipv4_bits(addrs[i])
+        if b != std.u64.MAX {
+            return std.sys.Ipv4Addr.from_bits(b.to_u32())
+        }
+    }
+    std.sys.Ipv4Addr.UNSPECIFIED
+}
+
+struct IoStep {
+    kind: u64, // 0 moved, 1 would-block, 2 ended, 3 failed
+    n: u64,
+}
+
+fn client_send(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> IoStep needs { std.sys.Net } {
+    try {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        IoStep { kind: 0, n: n }
+    } catch {
+        err => if err.kind == .WouldBlock { IoStep { kind: 1, n: 0 } } else { IoStep { kind: 3, n: 0 } },
+    }
+}
+
+fn client_recv(fd: std.os.Fd, mut into: std.bytes.Bytes) -> IoStep needs { std.sys.Net } {
+    try {
+        let n = std.sys.Net.recv_upto(fd, mut into, 8192)?
+        if n == 0 { IoStep { kind: 2, n: 0 } } else { IoStep { kind: 0, n: n } }
+    } catch {
+        err => if err.kind == .WouldBlock { IoStep { kind: 1, n: 0 } } else { IoStep { kind: 3, n: 0 } },
+    }
+}
+
+// One blocking-with-deadline HTTP/1.1 request over raw TCP. See the
+// file header: plain http only (HTTPS-SWAP), inline in the reactor.
+pub fn http_request(method: str, url: str, headers: Vec<str>, body: str) -> HttpResult needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let parts = parse_http_url(url)
+    if parts.port == 0 || parts.host.len() == 0 {
+        return http_fail("unsupported URL (plain http://host[:port]/path only)")
+    }
+    let ip = resolve_ipv4(parts.host)
+    if ip.bits() == 0 {
+        return http_fail("could not resolve host")
+    }
+    let addr = std.sys.SocketAddr.v4(ip, parts.port)
+    let timeout = std.os.Timespec { sec: 10, nsec: 0 }
+    let fd = std.sys.Net.connect(addr, .Some(timeout)) ?? return http_fail("connect failed")
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let req = std.bytes.Bytes.with_capacity(1024 + body.len())
+    req.push_str("${method} ${parts.path} HTTP/1.1\r\n")
+    req.push_str("Host: ${parts.host}\r\n")
+    for i in 0..headers.len() {
+        req.push_str("${headers[i]}\r\n")
+    }
+    req.push_str("Content-Length: ${body.len()}\r\n")
+    req.push_str("Connection: close\r\n\r\n")
+    req.push_str(body)
+    let timer = std.time.Timer.start()
+    let deadline: u64 = 10000000000 // 10s
+    let sent: u64 = 0
+    while sent < req.len() {
+        if std.time.Timer.elapsed_ns(timer) > deadline {
+            std.sys.Net.close_quiet(move fd)
+            return http_fail("send timed out")
+        }
+        let st = client_send(fd, req, sent)
+        if st.kind == 0 {
+            sent += st.n
+        } else if st.kind == 1 {
+            std.sys.Clock.sleep(std.time.millis(10))
+        } else {
+            std.sys.Net.close_quiet(move fd)
+            return http_fail("send failed")
+        }
+    }
+    let resp = std.bytes.Bytes.with_capacity(8192)
+    loop {
+        if std.time.Timer.elapsed_ns(timer) > deadline {
+            std.sys.Net.close_quiet(move fd)
+            return http_fail("response timed out")
+        }
+        if resp.len() > 262144 {
+            break
+        }
+        let st = client_recv(fd, mut resp)
+        if st.kind == 0 {
+            continue
+        } else if st.kind == 1 {
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        } else if st.kind == 2 {
+            break
+        } else {
+            std.sys.Net.close_quiet(move fd)
+            return http_fail("recv failed")
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    let text = resp.to_str() ?? ""
+    let sp = text.find(" ") ?? std.u64.MAX
+    if sp == std.u64.MAX || text.len() < sp + 4 {
+        return http_fail("malformed response")
+    }
+    let status = std.num.parse_u64(text[sp + 1..sp + 4]) ?? 0
+    let hend = text.find("\r\n\r\n") ?? std.u64.MAX
+    let rbody = if hend == std.u64.MAX { "".clone() } else { text[hend + 4..text.len()].clone() }
+    HttpResult { ok: status >= 200 && status < 300, status: status, body: rbody, error: "" }
+}
+
+// Exchange an authorization code for an access token (PKCE verifier
+// included). A rejected exchange — including a REPLAYED code, which
+// the provider refuses — comes back ok=false and the caller 403s.
+pub fn oauth_exchange_code(p: OAuthProvider, code: str, verifier: str, redirect_uri: str) -> HttpResult needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let form = "grant_type=authorization_code&code=${form_enc(code)}&redirect_uri=${form_enc(redirect_uri)}&client_id=${form_enc(p.client_id)}&client_secret=${form_enc(p.client_secret)}&code_verifier=${form_enc(verifier)}"
+    let headers = Vec.new<str>()
+    headers.push("Content-Type: application/x-www-form-urlencoded")
+    headers.push("Accept: application/json")
+    let res = http_request("POST", p.token_url, headers, form)
+    if !res.ok {
+        return res
+    }
+    let token = ojson_str(res.body, "access_token")
+    if token.len() == 0 {
+        return http_fail("token response carried no access_token")
+    }
+    HttpResult { ok: true, status: res.status, body: token, error: "" }
+}
+
+// Fetch and normalize userinfo for a provider. GitHub's subject is its
+// numeric id; Google's is the `sub` claim. (Real GitHub needs a second
+// call to /user/emails for a verified primary email; the mock asserts
+// email_verified inline — see the milestone report.)
+pub fn oauth_fetch_identity(p: OAuthProvider, access_token: str) -> IdentityResult needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let headers = Vec.new<str>()
+    headers.push("Authorization: Bearer ${access_token}")
+    headers.push("Accept: application/json")
+    let res = http_request("GET", p.userinfo_url, headers, "")
+    if !res.ok {
+        return IdentityResult { ok: false, ident: ProviderIdentity { subject: "", email: "", email_verified: false, display_name: "" }, error: "userinfo failed (${res.status})" }
+    }
+    let subject = if p.name == "github" {
+        let n = ojson_u64(res.body, "id")
+        if n > 0 { "${n}" } else { ojson_str(res.body, "id") }
+    } else {
+        ojson_str(res.body, "sub")
+    }
+    if subject.len() == 0 {
+        return IdentityResult { ok: false, ident: ProviderIdentity { subject: "", email: "", email_verified: false, display_name: "" }, error: "userinfo carried no subject" }
+    }
+    let name0 = ojson_str(res.body, "name")
+    let name = if name0.len() > 0 { name0 } else { ojson_str(res.body, "login") }
+    IdentityResult {
+        ok: true,
+        ident: ProviderIdentity {
+            subject: subject,
+            email: ojson_str(res.body, "email"),
+            email_verified: ojson_true(res.body, "email_verified"),
+            display_name: name,
+        },
+        error: "",
+    }
+}
+
+pub struct IdentityResult {
+    ok: bool,
+    ident: ProviderIdentity,
+    error: str,
+}
+
+// ---------- tests ----------
+
+fn ident(subject: str, email: str, verified: bool) -> ProviderIdentity {
+    ProviderIdentity { subject: subject.clone(), email: email.clone(), email_verified: verified, display_name: "Test Person" }
+}
+
+test "oauth: PKCE challenge matches the RFC 7636 test vector" {
+    // Appendix B of RFC 7636 — if SHA-256 or base64url-no-pad ever
+    // changes shape, every real provider rejects our authorize URL.
+    let v = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    assert pkce_challenge(v) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "oauth: first login creates user + identity + hashed session" {
+    let s = Store.new(DEFAULT_RATIO)
+    let now: u64 = 1000000000000
+    let r = oauth_login_with_token(mut s, "github", ident("424242", "dev@example.com", true), now, "session-token-1")
+    assert r.user_id == 1
+    assert s.users.len() == 1
+    assert s.users[0].email == "dev@example.com"
+    assert s.identities.len() == 1
+    assert s.identities[0].provider == "github"
+    assert s.identities[0].subject == "424242"
+    assert s.sessions.len() == 1
+    // the store holds ONLY the hash of the session token
+    assert s.sessions[0].token_hash == hash_api_key(r.session_token)
+    assert s.sessions[0].token_hash != r.session_token
+    assert s.sessions[0].expires_ns == now + SESSION_TTL_NS
+    // and the token validates
+    let chk = oauth_check_session(mut s, r.session_token, now)
+    assert chk.user_id == 1
+}
+
+test "oauth: second provider with the same verified email links to the same user" {
+    let s = Store.new(DEFAULT_RATIO)
+    let now: u64 = 1000000000000
+    let r1 = oauth_login_with_token(mut s, "github", ident("424242", "dev@example.com", true), now, "session-token-2")
+    let r2 = oauth_login_with_token(mut s, "google", ident("g-777", "dev@example.com", true), now, "session-token-3")
+    assert r2.user_id == r1.user_id
+    assert s.users.len() == 1
+    assert s.identities.len() == 2
+    // both sessions are live and resolve to the one user
+    assert oauth_check_session(mut s, r1.session_token, now).user_id == r1.user_id
+    assert oauth_check_session(mut s, r2.session_token, now).user_id == r1.user_id
+}
+
+test "oauth: an unverified email never auto-links and is never stored" {
+    let s = Store.new(DEFAULT_RATIO)
+    let now: u64 = 1000000000000
+    let r1 = oauth_login_with_token(mut s, "github", ident("424242", "dev@example.com", true), now, "session-token-4")
+    // same email, but the provider does NOT assert it as verified:
+    // this must become a separate account with no email on file,
+    // never a silent merge into r1's account.
+    let r2 = oauth_login_with_token(mut s, "google", ident("g-888", "dev@example.com", false), now, "session-token-5")
+    assert r2.user_id != r1.user_id
+    assert s.users.len() == 2
+    let ui = oauth_user_index(s, r2.user_id)
+    assert s.users[ui].email == ""
+    // and the unverified identity does not poison later lookups:
+    // the verified owner is still the only user with that email
+    assert s.users[oauth_user_by_email(s, "dev@example.com")].id == r1.user_id
+}
+
+test "oauth: expired session is rejected and purged; live session slides" {
+    let s = Store.new(DEFAULT_RATIO)
+    let now: u64 = 1000000000000
+    let r = oauth_login_with_token(mut s, "github", ident("424242", "dev@example.com", true), now, "session-token-6")
+    // past the 30-day expiry: rejected, and the row is purged
+    let late = now + SESSION_TTL_NS + 1
+    let chk = oauth_check_session(mut s, r.session_token, late)
+    assert chk.user_id == std.u64.MAX
+    assert chk.events.len() == 1 // the session_end purge event
+    assert s.sessions.len() == 0
+    // sliding: a check more than an hour after the last one extends
+    let r2 = oauth_login_with_token(mut s, "github", ident("424242", "dev@example.com", true), now, "session-token-7")
+    let t2 = now + SESSION_TOUCH_NS + 1000
+    let chk2 = oauth_check_session(mut s, r2.session_token, t2)
+    assert chk2.user_id == r2.user_id
+    assert chk2.events.len() == 1 // the session_touch event
+    // without the slide this instant would be past the ORIGINAL expiry
+    let chk3 = oauth_check_session(mut s, r2.session_token, now + SESSION_TTL_NS + 500)
+    assert chk3.user_id == r2.user_id
+}
+
+test "oauth: logout revokes the session immediately" {
+    let s = Store.new(DEFAULT_RATIO)
+    let now: u64 = 1000000000000
+    let r = oauth_login_with_token(mut s, "github", ident("424242", "dev@example.com", true), now, "session-token-8")
+    assert oauth_check_session(mut s, r.session_token, now).user_id == r.user_id
+    let body = oauth_logout(mut s, r.session_token)
+    assert body.len() > 0
+    assert s.sessions.len() == 0
+    assert oauth_check_session(mut s, r.session_token, now).user_id == std.u64.MAX
+    // a second logout of the same token is a no-op, not an error
+    assert oauth_logout(mut s, r.session_token) == ""
+}
+
+test "oauth: event replay reproduces users, identities, sessions, members" {
+    let live = Store.new(DEFAULT_RATIO)
+    let now: u64 = 1000000000000
+    let lines = Vec.new<str>()
+    let seq: u64 = 0
+    let r1 = oauth_login_with_token(mut live, "github", ident("424242", "dev@example.com", true), now, "session-token-9")
+    for i in 0..r1.events.len() {
+        seq += 1
+        lines.push("${seq}\t${r1.events[i]}")
+    }
+    let r2 = oauth_login_with_token(mut live, "google", ident("g-777", "dev@example.com", true), now, "session-token-10")
+    for i in 0..r2.events.len() {
+        seq += 1
+        lines.push("${seq}\t${r2.events[i]}")
+    }
+    let mb = oauth_add_member(mut live, "acme", r1.user_id, "owner")
+    seq += 1
+    lines.push("${seq}\t${mb}")
+
+    let replayed = Store.new(DEFAULT_RATIO)
+    for li in 0..lines.len() {
+        let applied = store_apply_event(mut replayed, lines[li])
+        assert applied == li + 1
+    }
+    assert replayed.users.len() == 1
+    assert replayed.identities.len() == 2
+    assert replayed.sessions.len() == 2
+    assert replayed.next_user_id == live.next_user_id
+    assert replayed.next_session_id == live.next_session_id
+    // a session token issued before the "restart" still validates
+    assert oauth_check_session(mut replayed, r1.session_token, now).user_id == r1.user_id
+    assert oauth_member_role(replayed, "acme", r1.user_id) == "owner"
+    // snapshot round-trip carries the auth state too
+    let snap = snapshot_text(live, 99)
+    let loaded = parse_snapshot(snap)
+    assert loaded.ok
+    assert loaded.store.users.len() == 1
+    assert loaded.store.identities.len() == 2
+    assert loaded.store.sessions.len() == 2
+    assert loaded.store.members.len() == 1
+    assert oauth_check_session(mut loaded.store, r2.session_token, now).user_id == r1.user_id
+}

@@ -92,6 +92,15 @@ pub struct Store {
     reports: Vec<ReportTotal>,
     providers: Vec<Provider>,
     window: Vec<f64>, // flat ring buffers: queue_index * FLOOR_WINDOW + slot
+    // OAuth portal login (milestone 3, oauth.blood). POSTGRES-SWAP:
+    // these vecs become the users / oauth_identities / sessions /
+    // queue_members tables in db/oauth-schema.sql.
+    users: Vec<User>,
+    identities: Vec<OAuthIdentity>,
+    sessions: Vec<Session>,
+    members: Vec<QueueMember>,
+    next_user_id: u64,
+    next_session_id: u64,
 }
 
 pub fn Store.new(ratio: f64) -> Store {
@@ -105,6 +114,12 @@ pub fn Store.new(ratio: f64) -> Store {
         reports: Vec.new<ReportTotal>(),
         providers: Vec.new<Provider>(),
         window: Vec.new<f64>(),
+        users: Vec.new<User>(),
+        identities: Vec.new<OAuthIdentity>(),
+        sessions: Vec.new<Session>(),
+        members: Vec.new<QueueMember>(),
+        next_user_id: 0,
+        next_session_id: 0,
     }
 }
 
