@@ -1,0 +1,863 @@
+namespace standby_gateway
+
+// Standby gateway HTTP layer: a single-threaded async reactor on
+// std.sys.Poll (the pattern proven in spike/mock-blood-async, TRD §13.4).
+// One Poll loop owns every connection; each connection is a state machine
+// in a Vec. NO worker-per-connection: Blood's task pool caps at ~253
+// concurrent workers (§13.3), the reactor held 3,000 (§13.4).
+//
+// HTTP is parsed minimally by hand over raw TCP — Blood 0.0.29's stdlib
+// has no HTTP server. Routes:
+//   POST /v1/chat/completions   OpenAI-shaped, streaming + non-streaming,
+//                               §2.7 hold model (keepalives / bounded hold
+//                               + 429 reattach by idempotency key)
+//   POST /v1/jobs               async submit -> 202 + job id
+//   GET  /v1/jobs/{id}          job status / result
+//   GET  /v1/models             model table
+//   GET  /v1/queue/status       caller's queue state
+//   POST /internal/pull         provider pull (lease next job)
+//   POST /internal/heartbeat    provider heartbeat
+//   POST /internal/jobs/{id}/chunk    provider streams a response chunk
+//   POST /internal/jobs/{id}/complete provider finishes a job
+//   GET  /internal/metrics      ledger + solvency snapshot
+//   GET  /health
+
+const LISTENER: u64 = 9223372036854775808
+const TICK_NS: u64 = 1000000000 // 1s reactor tick: keepalives + hold checks
+
+// ---------- small helpers ----------
+
+fn find_sub(s: str, needle: str) -> u64 {
+    s.find(needle) ?? std.u64.MAX
+}
+
+fn content_length(s: str) -> u64 {
+    let lower = std.text.ascii_lower_str(s)
+    let at = find_sub(lower, "content-length:")
+    if at == std.u64.MAX {
+        return 0
+    }
+    let rest = lower[at + 15..lower.len()].trim()
+    let digits: u64 = 0
+    while digits < rest.len() && rest.byte(digits) >= 48 && rest.byte(digits) <= 57 {
+        digits += 1
+    }
+    if digits == 0 {
+        return 0
+    }
+    std.num.parse_u64(rest[0..digits]) ?? 0
+}
+
+fn request_complete(s: str) -> bool {
+    let end = find_sub(s, "\r\n\r\n")
+    if end == std.u64.MAX {
+        return false
+    }
+    s.len() - (end + 4) >= content_length(s)
+}
+
+fn request_body(s: str) -> str {
+    let end = find_sub(s, "\r\n\r\n")
+    if end == std.u64.MAX {
+        return ""
+    }
+    s[end + 4..s.len()]
+}
+
+fn push_str(mut b: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        b.push_byte(s.byte(i))
+    }
+}
+
+// Minimal JSON field extraction (flat objects, string values with the
+// common escapes). Enough for OpenAI-shaped requests at milestone 1.
+fn json_str(body: str, key: str) -> str {
+    let pat = "\"${key}\""
+    let at = find_sub(body, pat)
+    if at == std.u64.MAX {
+        return ""
+    }
+    let rest = body[at + pat.len()..body.len()]
+    let colon = find_sub(rest, ":")
+    if colon == std.u64.MAX {
+        return ""
+    }
+    let v = rest[colon + 1..rest.len()].trim()
+    if v.len() == 0 || v.byte(0) != 34 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    let i: u64 = 1
+    while i < v.len() {
+        let c = v.byte(i)
+        if c == 92 && i + 1 < v.len() {
+            let n = v.byte(i + 1)
+            if n == 110 {
+                out.push_byte(10)
+            } else if n == 116 {
+                out.push_byte(9)
+            } else if n == 114 {
+                out.push_byte(13)
+            } else {
+                out.push_byte(n)
+            }
+            i += 2
+        } else if c == 34 {
+            break
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn json_u64(body: str, key: str) -> u64 {
+    let pat = "\"${key}\""
+    let at = find_sub(body, pat)
+    if at == std.u64.MAX {
+        return 0
+    }
+    let rest = body[at + pat.len()..body.len()]
+    let colon = find_sub(rest, ":")
+    if colon == std.u64.MAX {
+        return 0
+    }
+    let v = rest[colon + 1..rest.len()].trim()
+    let digits: u64 = 0
+    while digits < v.len() && v.byte(digits) >= 48 && v.byte(digits) <= 57 {
+        digits += 1
+    }
+    if digits == 0 {
+        return 0
+    }
+    std.num.parse_u64(v[0..digits]) ?? 0
+}
+
+fn json_true(body: str, key: str) -> bool {
+    let pat = "\"${key}\""
+    let at = find_sub(body, pat)
+    if at == std.u64.MAX {
+        return false
+    }
+    let rest = body[at + pat.len()..body.len()]
+    let colon = find_sub(rest, ":")
+    if colon == std.u64.MAX {
+        return false
+    }
+    rest[colon + 1..rest.len()].trim().starts_with("true")
+}
+
+// Which of the known models does this JSON body name? (pull / heartbeat)
+fn json_models(body: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    if body.contains("\"deepseek-flash\"") {
+        v.push("deepseek-flash")
+    }
+    if body.contains("\"glm-5.3\"") {
+        v.push("glm-5.3")
+    }
+    if body.contains("\"kimi-pro\"") {
+        v.push("kimi-pro")
+    }
+    v
+}
+
+fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34 {
+            out.push_str("\\\"")
+        } else if c == 92 {
+            out.push_str("\\\\")
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else if c == 9 {
+            out.push_str("\\t")
+        } else if c < 32 {
+            out.push_byte(32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn header_value(req: str, name: str) -> str {
+    let lower = std.text.ascii_lower_str(req)
+    let pat = "${name}:"
+    let at = find_sub(lower, pat)
+    if at == std.u64.MAX {
+        return ""
+    }
+    let rest = req[at + pat.len()..req.len()]
+    let end = find_sub(rest, "\r")
+    let v = if end == std.u64.MAX { rest } else { rest[0..end] }
+    v.trim().clone()
+}
+
+fn api_key_of(req: str) -> str {
+    let auth = header_value(req, "authorization")
+    if auth.len() > 7 {
+        let lower = std.text.ascii_lower_str(auth)
+        if lower.starts_with("bearer ") {
+            return auth[7..auth.len()].trim().clone()
+        }
+    }
+    header_value(req, "x-api-key")
+}
+
+// FNV-1a fingerprint, hex — the reattach key when a client sends no
+// Idempotency-Key (TRD §2.7: reattach by key OR request fingerprint).
+fn fingerprint(text: str) -> str {
+    let h: u64 = 1469598103934665603
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u64()) * 1099511628211
+    }
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16)
+    let shift: u64 = 60
+    while true {
+        let d = (h >> shift) & 15
+        out.push_byte(digits.byte(d))
+        if shift == 0 {
+            break
+        }
+        shift -= 4
+    }
+    out.to_str() ?? ""
+}
+
+fn cents(v: f64) -> u64 {
+    (v * 100.0 + 0.5).to_u64()
+}
+
+fn job_status_name(state: u64) -> str {
+    if state == JOB_QUEUED {
+        return "queued"
+    }
+    if state == JOB_RUNNING {
+        return "running"
+    }
+    if state == JOB_DONE {
+        return "completed"
+    }
+    "failed"
+}
+
+// ---------- connection state ----------
+
+pub struct Conn {
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    phase: u64, // 0 reading, 1 holding (§2.7), 2 flushing
+    stream: bool,
+    job_id: u64,
+    hold_start_ns: u64,
+    last_ka_ns: u64,
+}
+
+pub fn Conn.new() -> Conn {
+    Conn {
+        inbox: std.bytes.Bytes.with_capacity(8192),
+        outbox: std.bytes.Bytes.with_capacity(8192),
+        phase: 0,
+        stream: false,
+        job_id: 0,
+        hold_start_ns: 0,
+        last_ka_ns: 0,
+    }
+}
+
+priv struct Client {
+    priv raw: i32,
+    priv fd: std.os.Fd,
+    priv conn: Conn,
+}
+
+pub struct Server {
+    priv clients: Vec<Client>,
+    gw: Store,
+    hold_ns: u64, // bounded hold for non-streaming (§2.7 mode 2)
+    keepalive_ns: u64, // SSE keepalive interval (§2.7 mode 1)
+    controller_tick_ns: u64, // wall-clock period of one virtual hour
+    last_controller_ns: u64,
+}
+
+priv fn find_client(clients: Vec<Client>, raw: i32) -> Option<u64> {
+    let items = clients.view_linear()
+    for i in 0..items.len() {
+        if items[i].raw == raw {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn take_client(mut s: Server, raw: i32) -> Option<Client> {
+    let .Some(idx) = find_client(s.clients, raw) else { return .None }
+    try { .Some(s.clients.swap_remove(idx)?) } catch { std.NotFound {} => .None }
+}
+
+fn any_holding(s: Server) -> bool {
+    let items = s.clients.view_linear()
+    for i in 0..items.len() {
+        if items[i].conn.phase == 1 {
+            return true
+        }
+    }
+    false
+}
+
+// ---------- socket step classification (from the stdlib example) ----------
+
+pub enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+pub fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+pub fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        },
+    }
+}
+
+pub fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    watch_token(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+pub fn close_fd(move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    try {
+        let n = std.sys.Net.recv_upto(fd, mut into, 8192)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => step_of(err) }
+}
+
+fn write_some(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    try {
+        .Moved(std.sys.Net.send_from(fd, tx, from)?)
+    } catch { err => step_of(err) }
+}
+
+fn flush(mut poll: std.sys.Poller, fd: std.os.Fd, mut c: Conn) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let sent: Step = loop (at: u64 = 0) {
+        if at == c.outbox.len() {
+            break .Moved(at)
+        }
+        match write_some(fd, c.outbox, at) {
+            .Moved(n) => continue(at + n),
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved(n) => {
+            c.outbox.consume(n)
+            if c.outbox.len() > 0 {
+                watch(mut poll, fd.borrow().raw_fd(), std.sys.Interest.of(.Writable))
+                true
+            } else if c.phase == 2 {
+                false
+            } else {
+                watch(mut poll, fd.borrow().raw_fd(), std.sys.Interest.of(.Readable))
+                true
+            }
+        },
+        _ => false,
+    }
+}
+
+fn hang_up(mut s: Server, mut poll: std.sys.Poller, raw: i32) needs { std.sys.Poll, std.sys.Net } {
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    let held = take_client(mut s, raw)
+    if move held is .Some(cl) {
+        let Client { fd, .. } = move cl
+        close_fd(move fd)
+    }
+}
+
+// ---------- response builders ----------
+
+fn respond(mut c: Conn, status: str, body: str) {
+    push_str(mut c.outbox, "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")
+    c.phase = 2
+}
+
+fn respond_error(mut c: Conn, status: str, message: str) {
+    respond(mut c, status, "{\"error\": {\"message\": \"${json_escape(message)}\", \"type\": \"standby_error\"}}")
+}
+
+fn job_json(s: Store, ji: u64) -> str {
+    let j = s.jobs[ji]
+    let result = if j.state == JOB_DONE { "\"${json_escape(j.result)}\"" } else { "null" }
+    "{\"id\": ${j.id}, \"object\": \"job\", \"status\": \"${job_status_name(j.state)}\", \"model\": \"${j.model}\", \"queue\": \"${j.queue_id}\", \"gateway_tokens\": ${j.got_tokens}, \"reported_tokens\": ${j.reported_tokens}, \"value_cents\": ${cents(j.value)}, \"result\": ${result}}"
+}
+
+fn completion_json(s: Store, ji: u64) -> str {
+    let j = s.jobs[ji]
+    let prompt_tokens = count_tokens(j.prompt)
+    "{\"id\": \"chatcmpl-${j.id}\", \"object\": \"chat.completion\", \"created\": 0, \"model\": \"${j.model}\", \"choices\": [{\"index\": 0, \"message\": {\"role\": \"assistant\", \"content\": \"${json_escape(j.result)}\"}, \"finish_reason\": \"stop\"}], \"usage\": {\"prompt_tokens\": ${prompt_tokens}, \"completion_tokens\": ${j.got_tokens}, \"total_tokens\": ${prompt_tokens + j.got_tokens}}}"
+}
+
+fn sse_chunk(model: str, delta: str, finish: str) -> str {
+    "data: {\"id\": \"chatcmpl-stream\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"$model\", \"choices\": [{\"index\": 0, \"delta\": $delta, \"finish_reason\": $finish}]}\n\n"
+}
+
+// The held job finished: write the completion into the connection's outbox.
+fn finish_hold(mut s: Server, mut c: Conn) {
+    let ji = store_job_index(s.gw, c.job_id)
+    if ji == std.u64.MAX {
+        respond_error(mut c, "404 Not Found", "job not found")
+        return
+    }
+    if c.stream {
+        let model = s.gw.jobs[ji].model.clone()
+        let result = s.gw.jobs[ji].result.clone()
+        push_str(mut c.outbox, sse_chunk(model, "{\"role\": \"assistant\", \"content\": \"\"}", "null"))
+        push_str(mut c.outbox, sse_chunk(model, "{\"content\": \"${json_escape(result)}\"}", "null"))
+        push_str(mut c.outbox, sse_chunk(model, "{}", "\"stop\""))
+        push_str(mut c.outbox, "data: [DONE]\n\n")
+    } else {
+        let body = completion_json(s.gw, ji)
+        push_str(mut c.outbox, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")
+    }
+    c.phase = 2
+}
+
+// The bounded hold expired: 429 + Retry-After; the job lives on server-side
+// and the client's retry reattaches to it (§2.7 mode 2).
+fn expire_hold(mut s: Server, mut c: Conn, now: u64) {
+    let jitter = (now / 1000000000) % 5
+    let retry = 5 + jitter
+    let body = "{\"error\": {\"message\": \"job ${c.job_id} is still queued; retry with the same Idempotency-Key to reattach\", \"type\": \"rate_limit_error\", \"job_id\": ${c.job_id}}}"
+    push_str(mut c.outbox, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: ${retry}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")
+    c.phase = 2
+}
+
+// ---------- request routing ----------
+
+fn path_id(req: str, prefix: str) -> u64 {
+    if !req.starts_with(prefix) {
+        return 0
+    }
+    let rest = req[prefix.len()..req.len()]
+    let digits: u64 = 0
+    while digits < rest.len() && rest.byte(digits) >= 48 && rest.byte(digits) <= 57 {
+        digits += 1
+    }
+    if digits == 0 {
+        return 0
+    }
+    std.num.parse_u64(rest[0..digits]) ?? 0
+}
+
+fn begin(mut s: Server, mut c: Conn, now: u64) {
+    let req = c.inbox.to_str() ?? ""
+
+    if req.starts_with("GET /health") {
+        respond(mut c, "200 OK", "{\"ok\": true}")
+        return
+    }
+    if req.starts_with("GET /v1/models") {
+        respond(mut c, "200 OK", "{\"object\": \"list\", \"data\": [{\"id\": \"deepseek-flash\", \"object\": \"model\"}, {\"id\": \"glm-5.3\", \"object\": \"model\"}, {\"id\": \"kimi-pro\", \"object\": \"model\"}]}")
+        return
+    }
+    if req.starts_with("GET /internal/metrics") {
+        let worst = store_worst_cost_fraction(s.gw)
+        respond(mut c, "200 OK", "{\"tick\": ${s.gw.tick}, \"queues\": ${s.gw.queues.len()}, \"jobs\": ${s.gw.jobs.len()}, \"ledger_entries\": ${s.gw.ledger.len()}, \"providers\": ${s.gw.providers.len()}, \"worst_cost_fraction\": ${worst}}")
+        return
+    }
+
+    let body = request_body(req).clone()
+
+    // --- provider pull protocol (TRD §3) ---
+    if req.starts_with("POST /internal/heartbeat") {
+        let pid = json_str(body, "provider_id")
+        store_heartbeat(mut s.gw, pid, body, now)
+        respond(mut c, "200 OK", "{\"ok\": true}")
+        return
+    }
+    if req.starts_with("POST /internal/pull") {
+        let pid = json_str(body, "provider_id")
+        let id = store_pull(mut s.gw, pid, json_models(body))
+        if id == 0 {
+            push_str(mut c.outbox, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            c.phase = 2
+            return
+        }
+        let ji = store_job_index(s.gw, id)
+        let j = s.gw.jobs[ji]
+        respond(mut c, "200 OK", "{\"job_id\": ${j.id}, \"model\": \"${j.model}\", \"queue\": \"${j.queue_id}\", \"prompt\": \"${json_escape(j.prompt)}\", \"max_tokens\": ${j.max_tokens}}")
+        return
+    }
+    if req.starts_with("POST /internal/jobs/") {
+        let id = path_id(req, "POST /internal/jobs/")
+        if req.contains("/chunk") {
+            let text = json_str(body, "text")
+            let total = store_chunk(mut s.gw, id, text)
+            respond(mut c, "200 OK", "{\"counted_total\": ${total}}")
+            return
+        }
+        if req.contains("/complete") {
+            let reported = json_u64(body, "reported_tokens")
+            let ji = store_job_index(s.gw, id)
+            if store_complete(mut s.gw, id, reported) {
+                let j = s.gw.jobs[ji]
+                respond(mut c, "200 OK", "{\"ok\": true, \"gateway_tokens\": ${j.got_tokens}, \"value_cents\": ${cents(j.value)}}")
+            } else {
+                respond_error(mut c, "404 Not Found", "no such running job")
+            }
+            return
+        }
+        respond_error(mut c, "404 Not Found", "unknown internal route")
+        return
+    }
+
+    // --- client surface: everything below needs a queue API key ---
+    let key = api_key_of(req)
+    let qi = store_queue_by_key(s.gw, key)
+    if qi == std.u64.MAX {
+        respond_error(mut c, "401 Unauthorized", "invalid API key")
+        return
+    }
+    let queue_id = s.gw.queues[qi].id.clone()
+
+    if req.starts_with("GET /v1/queue/status") {
+        let q = s.gw.queues[qi]
+        respond(mut c, "200 OK", "{\"queue\": \"${q.id}\", \"score\": ${q.score}, \"served_cents\": ${cents(q.served)}, \"budget_cents\": ${cents(q.budget)}, \"in_flight\": ${q.in_flight}, \"jobs_done\": ${q.jobs_done}}")
+        return
+    }
+    if req.starts_with("GET /v1/jobs/") {
+        let id = path_id(req, "GET /v1/jobs/")
+        let ji = store_job_index(s.gw, id)
+        if ji == std.u64.MAX || s.gw.jobs[ji].queue_id != queue_id {
+            respond_error(mut c, "404 Not Found", "job not found")
+            return
+        }
+        respond(mut c, "200 OK", job_json(s.gw, ji))
+        return
+    }
+    if req.starts_with("POST /v1/jobs") {
+        let model = json_str(body, "model")
+        if !model_known(model) {
+            respond_error(mut c, "400 Bad Request", "unknown model")
+            return
+        }
+        let prompt = json_str(body, "prompt")
+        let max_tokens = json_u64(body, "max_tokens")
+        let idem = json_str(body, "idempotency_key")
+        let id = store_submit(mut s.gw, queue_id, model, prompt, if max_tokens == 0 { 1024 } else { max_tokens }, idem)
+        let ji = store_job_index(s.gw, id)
+        let out = job_json(s.gw, ji)
+        respond(mut c, "202 Accepted", out)
+        return
+    }
+    if req.starts_with("POST /v1/chat/completions") {
+        let model = json_str(body, "model")
+        if !model_known(model) {
+            respond_error(mut c, "400 Bad Request", "unknown model")
+            return
+        }
+        // Milestone-1 prompt extraction: "prompt" if present, else the
+        // first "content" field of the messages array.
+        let prompt0 = json_str(body, "prompt")
+        let prompt = if prompt0.len() > 0 { prompt0 } else { json_str(body, "content") }
+        let max_tokens = json_u64(body, "max_tokens")
+        let stream = json_true(body, "stream")
+        let idem0 = header_value(req, "idempotency-key")
+        let idem = if idem0.len() > 0 { idem0 } else { fingerprint("${queue_id}|${model}|${prompt}") }
+        let id = store_submit(mut s.gw, queue_id, model, prompt, if max_tokens == 0 { 1024 } else { max_tokens }, idem)
+        let ji = store_job_index(s.gw, id)
+        if s.gw.jobs[ji].state == JOB_DONE {
+            // reattach to a finished job: answer immediately
+            if stream {
+                push_str(mut c.outbox, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
+                c.stream = true
+                c.job_id = id
+                finish_hold(mut s, mut c)
+            } else {
+                respond(mut c, "200 OK", completion_json(s.gw, ji))
+            }
+            return
+        }
+        // hold this connection as a view onto the server-side job (§2.7)
+        c.job_id = id
+        c.stream = stream
+        c.hold_start_ns = now
+        c.last_ka_ns = now
+        if stream {
+            push_str(mut c.outbox, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
+            push_str(mut c.outbox, ": standby queue keepalive\n\n")
+        }
+        c.phase = 1
+        return
+    }
+    respond_error(mut c, "404 Not Found", "unknown route")
+}
+
+// ---------- event handling ----------
+
+fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        match move next {
+            .None => break,
+            .Some(client) => {
+                let raw = client.borrow().raw_fd()
+                if watch(mut poll, raw, std.sys.Interest.of(.Readable)) {
+                    s.clients.push_linear(Client { raw, fd: move client, conn: Conn.new() })
+                } else {
+                    close_fd(move client)
+                }
+                continue
+            },
+        }
+    }
+}
+
+fn on_client(mut s: Server, mut poll: std.sys.Poller, raw: i32, writable: bool, dead: bool, now: u64) needs { std.sys.Poll, std.sys.Net } {
+    let .Some(cl) = take_client(mut s, raw) else { return }
+    let Client { raw: client_raw, fd, conn: c } = move cl
+    if dead {
+        std.sys.Poll.deregister(mut poll, client_raw) ?? ()
+        close_fd(move fd)
+        return
+    }
+    let open = if writable {
+        flush(mut poll, fd, mut c)
+    } else if c.phase == 0 {
+        match read_some(fd, mut c.inbox) {
+            .Moved(_) => {
+                let so_far = c.inbox.to_str() ?? ""
+                if request_complete(so_far) {
+                    begin(mut s, mut c, now)
+                    flush(mut poll, fd, mut c)
+                } else {
+                    watch(mut poll, client_raw, std.sys.Interest.of(.Readable))
+                    true
+                }
+            },
+            .Blocked => {
+                watch(mut poll, client_raw, std.sys.Interest.of(.Readable))
+                true
+            },
+            _ => false,
+        }
+    } else if c.phase == 1 {
+        // Holding: a readable event is the client hanging up (the job
+        // lives on server-side; it may reattach) or stray bytes (ignored).
+        match read_some(fd, mut c.inbox) {
+            .Ended => false,
+            .Failed => false,
+            _ => {
+                watch(mut poll, client_raw, std.sys.Interest.of(.Readable))
+                true
+            },
+        }
+    } else {
+        flush(mut poll, fd, mut c)
+    }
+    if open {
+        s.clients.push_linear(Client { raw: client_raw, fd: move fd, conn: move c })
+    } else {
+        std.sys.Poll.deregister(mut poll, client_raw) ?? ()
+        close_fd(move fd)
+    }
+}
+
+// One reactor tick (1s): advance the controller clock when due, then
+// service held connections — keepalives for streaming holds, completion
+// delivery, and bounded-hold expiry for non-streaming holds (§2.7).
+fn tick(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net } {
+    if now - s.last_controller_ns >= s.controller_tick_ns {
+        store_tick(mut s.gw)
+        s.last_controller_ns = now
+    }
+    let holding: Vec<i32> = Vec.new()
+    {
+        let items = s.clients.view_linear()
+        for i in 0..items.len() {
+            if items[i].conn.phase == 1 {
+                holding.push(items[i].raw)
+            }
+        }
+    }
+    for j in 0..holding.len() {
+        let raw = holding[j]
+        let .Some(cl) = take_client(mut s, raw) else { continue }
+        let Client { raw: client_raw, fd, conn: c } = move cl
+        let ji = store_job_index(s.gw, c.job_id)
+        let done = ji != std.u64.MAX && s.gw.jobs[ji].state == JOB_DONE
+        if done {
+            finish_hold(mut s, mut c)
+        } else if c.stream {
+            if now - c.last_ka_ns >= s.keepalive_ns {
+                push_str(mut c.outbox, ": standby queue keepalive\n\n")
+                c.last_ka_ns = now
+            }
+        } else if now - c.hold_start_ns >= s.hold_ns {
+            expire_hold(mut s, mut c, now)
+        }
+        let open = flush(mut poll, fd, mut c)
+        if open {
+            s.clients.push_linear(Client { raw: client_raw, fd: move fd, conn: move c })
+        } else {
+            std.sys.Poll.deregister(mut poll, client_raw) ?? ()
+            close_fd(move fd)
+        }
+    }
+}
+
+// ---------- main loop ----------
+
+pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, move gw: Store, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let s = Server {
+        clients: Vec.new_linear<Client>(),
+        gw: gw,
+        hold_ns: hold_ns,
+        keepalive_ns: keepalive_ns,
+        controller_tick_ns: controller_tick_ns,
+        last_controller_ns: 0,
+    }
+    defer {
+        let Server { clients, .. } = move s
+        Vec.drain_with<Client>(move clients, |move cl: Client| {
+            let Client { fd, .. } = move cl
+            close_fd(move fd)
+        })
+    }
+    let listener_raw = listener.borrow().raw_fd()
+    if !watch_token(mut poll, listener_raw, LISTENER, std.sys.Interest.of(.Readable)) {
+        return std.sys.io(std.sys.IoKind.Invalid, "listener")
+    }
+    let timer = std.time.Timer.start()
+    s.last_controller_ns = std.time.Timer.elapsed_ns(timer)
+    let next_tick: u64 = TICK_NS
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        let now = std.time.Timer.elapsed_ns(timer)
+        if now >= next_tick {
+            tick(mut s, mut poll, now)
+            next_tick = std.time.Timer.elapsed_ns(timer) + TICK_NS
+        }
+        let timeout: Option<u64> = if any_holding(s) {
+            let n2 = std.time.Timer.elapsed_ns(timer)
+            if n2 < next_tick { .Some(next_tick - n2) } else { .Some(0) }
+        } else {
+            .None
+        }
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, timeout)?
+            let now2 = std.time.Timer.elapsed_ns(timer)
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == LISTENER {
+                    accept_all(mut s, mut poll, listener)
+                } else {
+                    let raw = (ev.token.raw - 1).to_i32()
+                    on_client(mut s, mut poll, raw, ev.writable, ev.hangup || ev.error, now2)
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        match failed {
+            .Some(value) => break value,
+            .None => continue,
+        }
+    }
+}
+
+pub fn serve(port: u16, move gw: Store, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1024, v6_only: .None })?
+    let blocked: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if blocked is .Some(value) {
+        close_fd(move listener)
+        fail value
+    }
+    let poll: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match poll {
+        .None => {
+            close_fd(move listener)
+            fail std.sys.io(std.sys.IoKind.Invalid, "poll")
+        },
+        .Some(queue) => {
+            let q = queue
+            let stopped = run(listener, mut q, move gw, hold_ns, keepalive_ns, controller_tick_ns)
+            std.sys.Poll.close(mut q) ?? ()
+            close_fd(move listener)
+            fail stopped
+        },
+    }
+}
+
+fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.len() == 0 {
+        return fallback
+    }
+    std.num.parse_u64(v) ?? fallback
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let port = env_u64("STANDBY_PORT", 8795).to_u16()
+    let hold_secs = env_u64("STANDBY_HOLD_SECS", 240)
+    let keepalive_secs = env_u64("STANDBY_KEEPALIVE_SECS", 12)
+    let tick_secs = env_u64("STANDBY_TICK_SECS", 60)
+    let ratio_text = std.sys.Env.var("STANDBY_RATIO") ?? ""
+    let ratio = if ratio_text.len() > 0 { std.num.parse_f64(ratio_text) ?? DEFAULT_RATIO } else { DEFAULT_RATIO }
+    let gw = Store.new(ratio)
+    // Milestone-1 seed queue: stub auth — the API key is the credential.
+    let _ = store_add_queue(mut gw, "dev", "sk-standby-dev")
+    std.sys.Stdio.eprintln("standby gateway (Blood, async reactor) listening on 127.0.0.1:${port}")
+    std.sys.Stdio.eprintln("dev queue: id=dev api_key=sk-standby-dev (milestone-1 stub auth)")
+    try {
+        serve(port, move gw, hold_secs * 1000000000, keepalive_secs * 1000000000, tick_secs * 1000000000)?
+        0
+    } catch {
+        _ => 1,
+    }
+}

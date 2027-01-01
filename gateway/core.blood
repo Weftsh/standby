@@ -1,0 +1,636 @@
+namespace standby_gateway
+
+// Standby gateway core: job store, queue accounts, two-tranche solvency
+// controller, floor-first scheduler, gateway-side metering and ledger.
+// Ported from the Go queue-core spike (TRD §13.6) and the reference samples
+// in TRD §14. Pure logic, no I/O: the reactor in main.blood owns sockets;
+// everything here is unit-tested with `blood test`.
+//
+// Time is virtual: one store_tick() = one hour (TRD rates are hourly).
+// The HTTP layer advances ticks on a wall-clock timer.
+
+// ---------- queues ----------
+
+pub struct Queue {
+    id: str,
+    api_key: str, // stub identity for milestone 1: the key IS the credential
+    score: f64, // priority score 0..100 (TRD §2.4)
+    served: f64, // list $ served this month, gateway-metered only
+    budget: f64, // B, the solvent served-value budget (TRD §2.5)
+    maint_rate: f64, // maintenance tranche refill, $ of list value per hour
+    maint_bucket: f64, // maintenance bucket balance ($)
+    tick_served: f64, // list $ served in the current hour
+    window_sum: f64, // list $ served over the trailing floor window
+    window_len: u64, // hours currently in the window (<= FLOOR_WINDOW)
+    window_head: u64, // ring position in the store's flat window array
+    in_flight: u64,
+    jobs_done: u64,
+}
+
+pub fn queue_floor_rate(q: Queue) -> f64 {
+    q.budget / FLOOR_DIVISOR // $ of list value per hour (TRD §2.5 amendment)
+}
+
+// ---------- jobs ----------
+
+pub const JOB_QUEUED: u64 = 0
+pub const JOB_RUNNING: u64 = 1
+pub const JOB_DONE: u64 = 2
+pub const JOB_FAILED: u64 = 3
+
+pub struct Job {
+    id: u64,
+    queue_id: str,
+    model: str,
+    prompt: str,
+    max_tokens: u64, // requested output tokens (dispatch estimate)
+    got_tokens: u64, // tokens the GATEWAY counted from the stream
+    reported_tokens: u64, // what the provider claimed (fraud signal only)
+    value: f64, // list $ value of got_tokens, set at completion
+    state: u64,
+    submit_tick: u64,
+    provider_id: str,
+    idem_key: str, // idempotency key ("" = none)
+    result: str, // gateway-accumulated response text
+}
+
+// ---------- ledger ----------
+
+pub struct LedgerEntry {
+    job_id: u64,
+    queue_id: str,
+    model: str,
+    tokens: u64, // gateway-counted, never provider-reported
+    value: f64, // list $
+    cost: f64, // value * blended cost ratio
+    reported: u64, // provider-reported tokens, kept only as a fraud signal
+}
+
+pub struct ReportTotal {
+    provider_id: str,
+    reported: u64,
+}
+
+// ---------- providers ----------
+
+pub struct Provider {
+    id: str,
+    models: str, // free-form model list from the last heartbeat
+    last_seen_ns: u64,
+}
+
+// ---------- store ----------
+
+pub struct Store {
+    ratio: f64, // blended supply cost ratio
+    tick: u64, // virtual hours elapsed
+    next_id: u64,
+    queues: Vec<Queue>,
+    jobs: Vec<Job>,
+    ledger: Vec<LedgerEntry>,
+    reports: Vec<ReportTotal>,
+    providers: Vec<Provider>,
+    window: Vec<f64>, // flat ring buffers: queue_index * FLOOR_WINDOW + slot
+}
+
+pub fn Store.new(ratio: f64) -> Store {
+    Store {
+        ratio: ratio,
+        tick: 0,
+        next_id: 0,
+        queues: Vec.new<Queue>(),
+        jobs: Vec.new<Job>(),
+        ledger: Vec.new<LedgerEntry>(),
+        reports: Vec.new<ReportTotal>(),
+        providers: Vec.new<Provider>(),
+        window: Vec.new<f64>(),
+    }
+}
+
+pub fn store_budget(ratio: f64) -> f64 {
+    SAFETY_FACTOR * NET_PER_QUEUE / ratio
+}
+
+pub fn store_maint_rate() -> f64 {
+    (MAINT_FRACTION * NET_PER_QUEUE / MAINT_WORST_RATIO) / MONTH_HOURS
+}
+
+pub fn store_add_queue(mut s: Store, id: str, api_key: str) -> u64 {
+    let idx = s.queues.len()
+    let rate = store_maint_rate()
+    s.queues.push(Queue {
+        id: id.clone(),
+        api_key: api_key.clone(),
+        score: SCORE_MAX,
+        served: 0.0,
+        budget: store_budget(s.ratio),
+        maint_rate: rate,
+        maint_bucket: rate, // one hour of maintenance available immediately
+        tick_served: 0.0,
+        window_sum: 0.0,
+        window_len: 0,
+        window_head: 0,
+        in_flight: 0,
+        jobs_done: 0,
+    })
+    for _ in 0..FLOOR_WINDOW {
+        s.window.push(0.0)
+    }
+    idx
+}
+
+pub fn store_queue_index(s: Store, id: str) -> u64 {
+    for i in 0..s.queues.len() {
+        if s.queues[i].id == id {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+pub fn store_queue_by_key(s: Store, api_key: str) -> u64 {
+    for i in 0..s.queues.len() {
+        if s.queues[i].api_key == api_key {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+pub fn store_job_index(s: Store, job_id: u64) -> u64 {
+    for i in 0..s.jobs.len() {
+        if s.jobs[i].id == job_id {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+// ---------- submission & idempotency (TRD §2.2) ----------
+
+// Submit a job. A non-empty idem_key reattaches to the existing job for
+// (queue, key) instead of creating a duplicate — this is what makes the
+// §2.7 bounded-hold + retry cycle land on the same server-side job.
+pub fn store_submit(mut s: Store, queue_id: str, model: str, prompt: str, max_tokens: u64, idem_key: str) -> u64 {
+    if idem_key.len() > 0 {
+        for i in 0..s.jobs.len() {
+            if s.jobs[i].queue_id == queue_id && s.jobs[i].idem_key == idem_key {
+                return s.jobs[i].id
+            }
+        }
+    }
+    s.next_id += 1
+    let id = s.next_id
+    s.jobs.push(Job {
+        id: id,
+        queue_id: queue_id.clone(),
+        model: model.clone(),
+        prompt: prompt.clone(),
+        max_tokens: max_tokens,
+        got_tokens: 0,
+        reported_tokens: 0,
+        value: 0.0,
+        state: JOB_QUEUED,
+        submit_tick: s.tick,
+        provider_id: "",
+        idem_key: idem_key.clone(),
+        result: "",
+    })
+    id
+}
+
+// ---------- controller tick (TRD §14.3) ----------
+
+// One virtual hour: roll the floor window, refill the maintenance bucket,
+// regenerate priority score with pace modulation.
+pub fn store_tick(mut s: Store) {
+    s.tick += 1
+    let pace = s.tick.to_f64() / MONTH_HOURS
+    for qi in 0..s.queues.len() {
+        // roll this queue's served-this-hour into its trailing window ring
+        let slot = qi * FLOOR_WINDOW + s.queues[qi].window_head
+        if s.queues[qi].window_len >= FLOOR_WINDOW {
+            s.queues[qi].window_sum -= s.window[slot]
+        } else {
+            s.queues[qi].window_len += 1
+        }
+        s.window[slot] = s.queues[qi].tick_served
+        s.queues[qi].window_sum += s.queues[qi].tick_served
+        s.queues[qi].window_head = (s.queues[qi].window_head + 1) % FLOOR_WINDOW
+        s.queues[qi].tick_served = 0.0
+        // maintenance bucket refill, capped at 2h of rate (TRD §14.3)
+        let refill = s.queues[qi].maint_bucket + s.queues[qi].maint_rate
+        let cap = s.queues[qi].maint_rate * 2.0
+        s.queues[qi].maint_bucket = if refill < cap { refill } else { cap }
+        // regeneration, slowed when ahead of the linear pace curve
+        let expected = s.queues[qi].budget * pace
+        let mult = if expected > 0.0 {
+            let r = s.queues[qi].served / expected
+            if r > 1.25 {
+                0.25
+            } else if r > 1.0 {
+                0.5
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        }
+        let score = s.queues[qi].score + REGEN_PER_HOUR * mult
+        s.queues[qi].score = if score < SCORE_MAX { score } else { SCORE_MAX }
+    }
+}
+
+// ---------- dispatch gate (TRD §14.1) ----------
+
+// Returns 0 = dispatch within budget, 1 = dispatch on maintenance tranche,
+// 2 = not dispatchable now. ALL service draws against B, floor included.
+pub fn store_tranche(s: Store, qi: u64, j: Job) -> u64 {
+    if s.queues[qi].in_flight >= CONCURRENCY_CAP {
+        return 2
+    }
+    let est = model_value(j.model, j.max_tokens)
+    if s.queues[qi].served + est <= s.queues[qi].budget {
+        return 0
+    }
+    if est <= s.queues[qi].maint_bucket {
+        return 1
+    }
+    2
+}
+
+fn model_wanted(models: Vec<str>, name: str) -> bool {
+    if models.len() == 0 {
+        return true
+    }
+    for i in 0..models.len() {
+        if models[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+// ---------- scheduler (TRD §14.2) ----------
+
+// Provider pull: pick the next dispatchable job for `models` and lease it.
+// Floor tier first: queues below their trailing-window floor entitlement,
+// ordered by least trailing served value (max-min fairness). Burst tier:
+// priority score x aging. Returns the job id, or 0 if nothing dispatchable.
+pub fn store_pull(mut s: Store, provider_id: str, models: Vec<str>) -> u64 {
+    let best: u64 = std.u64.MAX
+    let best_floor: f64 = 0.0
+    let best_second: f64 = 0.0
+    for ji in 0..s.jobs.len() {
+        if s.jobs[ji].state != JOB_QUEUED {
+            continue
+        }
+        if !model_wanted(models, s.jobs[ji].model) {
+            continue
+        }
+        let qi = store_queue_index(s, s.jobs[ji].queue_id)
+        if qi == std.u64.MAX {
+            continue
+        }
+        if store_tranche(s, qi, s.jobs[ji]) == 2 {
+            continue
+        }
+        // floor deficit over the trailing window, capped (TRD §13.6)
+        let q = s.queues[qi]
+        let hours = if q.window_len < 1 { 1.0 } else { q.window_len.to_f64() }
+        let deficit0 = queue_floor_rate(q) * hours - q.window_sum
+        let cap = queue_floor_rate(q) * FLOOR_DEFICIT_CAP_HOURS
+        let deficit = if deficit0 > cap { cap } else { deficit0 }
+        let aging = 1.0 + (s.tick - s.jobs[ji].submit_tick).to_f64() / 50.0
+        let floor_tier: f64 = 0.0
+        let second: f64 = 0.0
+        if deficit > 0.0 {
+            floor_tier = 1.0
+            second = 0.0 - q.window_sum // least-served first (max-min)
+        } else {
+            second = q.score * aging
+        }
+        if best == std.u64.MAX || floor_tier > best_floor || (floor_tier == best_floor && second > best_second) {
+            best = ji
+            best_floor = floor_tier
+            best_second = second
+        }
+    }
+    if best == std.u64.MAX {
+        return 0
+    }
+    let qi = store_queue_index(s, s.jobs[best].queue_id)
+    let tranche = store_tranche(s, qi, s.jobs[best])
+    if tranche == 1 {
+        s.queues[qi].maint_bucket -= model_value(s.jobs[best].model, s.jobs[best].max_tokens)
+    }
+    s.jobs[best].state = JOB_RUNNING
+    s.jobs[best].provider_id = provider_id.clone()
+    s.queues[qi].in_flight += 1
+    s.jobs[best].id
+}
+
+// ---------- metering & completion (TRD §2.6, §14.4) ----------
+
+// Tokenizer stub for milestone 1: a token is a maximal run of
+// non-whitespace characters. Production uses each model's own tokenizer;
+// the invariant that matters — the gateway counts, never the provider —
+// is fully in force here.
+pub fn count_tokens(text: str) -> u64 {
+    let n: u64 = 0
+    let in_word = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 32 || c == 10 || c == 13 || c == 9 {
+            in_word = false
+        } else if !in_word {
+            in_word = true
+            n += 1
+        }
+    }
+    n
+}
+
+// A provider streams one chunk of a running job's response through the
+// gateway. The gateway counts the tokens itself and accumulates the text.
+// Returns the job's gateway-counted token total so far (0 = no such job).
+pub fn store_chunk(mut s: Store, job_id: u64, text: str) -> u64 {
+    let ji = store_job_index(s, job_id)
+    if ji == std.u64.MAX {
+        return 0
+    }
+    if s.jobs[ji].state != JOB_RUNNING {
+        return s.jobs[ji].got_tokens
+    }
+    s.jobs[ji].got_tokens += count_tokens(text)
+    let prev = s.jobs[ji].result
+    s.jobs[ji].result = "${prev}${text}"
+    s.jobs[ji].got_tokens
+}
+
+// Complete a running job. The ledger records ONLY gateway-counted tokens;
+// the provider's reported count is stored separately as a fraud signal
+// (TRD §2.6 discrepancy rule) and never affects served value or payouts.
+pub fn store_complete(mut s: Store, job_id: u64, reported_tokens: u64) -> bool {
+    let ji = store_job_index(s, job_id)
+    if ji == std.u64.MAX {
+        return false
+    }
+    if s.jobs[ji].state != JOB_RUNNING {
+        return false
+    }
+    let qi = store_queue_index(s, s.jobs[ji].queue_id)
+    let tokens = s.jobs[ji].got_tokens
+    let job_queue = s.jobs[ji].queue_id.clone()
+    let job_model = s.jobs[ji].model.clone()
+    let value = model_value(job_model, tokens)
+    s.jobs[ji].value = value
+    s.jobs[ji].reported_tokens = reported_tokens
+    s.jobs[ji].state = JOB_DONE
+    if qi != std.u64.MAX {
+        s.queues[qi].in_flight -= 1
+        s.queues[qi].served += value
+        s.queues[qi].tick_served += value
+        s.queues[qi].jobs_done += 1
+        let burned = s.queues[qi].score - BURN_PER_DOLLAR * value
+        s.queues[qi].score = if burned > 0.0 { burned } else { 0.0 }
+    }
+    s.ledger.push(LedgerEntry {
+        job_id: job_id,
+        queue_id: job_queue,
+        model: job_model,
+        tokens: tokens,
+        value: value,
+        cost: value * s.ratio,
+        reported: reported_tokens,
+    })
+    // fraud signal: accumulate the provider's claimed total separately
+    let pid = s.jobs[ji].provider_id.clone()
+    let found = false
+    for i in 0..s.reports.len() {
+        if s.reports[i].provider_id == pid {
+            s.reports[i].reported += reported_tokens
+            found = true
+            break
+        }
+    }
+    if !found {
+        s.reports.push(ReportTotal { provider_id: pid, reported: reported_tokens })
+    }
+    true
+}
+
+// ---------- heartbeats (TRD §3.2) ----------
+
+pub fn store_heartbeat(mut s: Store, provider_id: str, models: str, now_ns: u64) {
+    for i in 0..s.providers.len() {
+        if s.providers[i].id == provider_id {
+            s.providers[i].models = models.clone()
+            s.providers[i].last_seen_ns = now_ns
+            return
+        }
+    }
+    s.providers.push(Provider { id: provider_id.clone(), models: models.clone(), last_seen_ns: now_ns })
+}
+
+// ---------- invariant helpers (used by tests and /metrics) ----------
+
+// Worst queue's realized cost as a fraction of net revenue. The §2.5
+// amendment bounds this at 0.95 for any demand pattern and model mix.
+pub fn store_worst_cost_fraction(s: Store) -> f64 {
+    let worst: f64 = 0.0
+    for i in 0..s.queues.len() {
+        let frac = s.queues[i].served * s.ratio / NET_PER_QUEUE
+        if frac > worst {
+            worst = frac
+        }
+    }
+    worst
+}
+
+pub fn store_queue_served(s: Store, queue_id: str) -> f64 {
+    let qi = store_queue_index(s, queue_id)
+    if qi == std.u64.MAX {
+        return 0.0
+    }
+    s.queues[qi].served
+}
+
+// ---------- tests ----------
+
+// Build a chunk of text with exactly n "tokens" (whitespace-separated words).
+fn words(n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(n * 2 + 1)
+    for _ in 0..n {
+        b.push_str("w ")
+    }
+    b.to_str() ?? ""
+}
+
+fn all_models() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("deepseek-flash")
+    v.push("glm-5.3")
+    v.push("kimi-pro")
+    v
+}
+
+// Run one job end-to-end as a well-behaved provider: pull, stream exactly
+// `tokens` tokens through the gateway, complete honestly.
+fn run_one(mut s: Store, tokens: u64) -> u64 {
+    let id = store_pull(mut s, "test-provider", all_models())
+    if id == 0 {
+        return 0
+    }
+    let _ = store_chunk(mut s, id, words(tokens))
+    let _ = store_complete(mut s, id, tokens)
+    id
+}
+
+test "solvency: a flooding queue can never cost more than 95% of net" {
+    let s = Store.new(DEFAULT_RATIO)
+    let _ = store_add_queue(mut s, "flood", "k-flood")
+    // 200 virtual hours of maximal demand: huge Kimi jobs (the expensive
+    // mix from the §13.5 attack scenario), refilled every hour.
+    for _t in 0..200 {
+        for _n in 0..8 {
+            let _ = store_submit(mut s, "flood", "kimi-pro", "attack", 200000, "")
+        }
+        loop {
+            if run_one(mut s, 200000) == 0 {
+                break
+            }
+        }
+        store_tick(mut s)
+    }
+    // Phase 2: the $1.80 jobs are larger than the whole maintenance bucket
+    // (max ~$0.135), so per TRD §14.1 they can never dispatch past B. Small
+    // jobs can: they drain the maintenance tranche hour by hour.
+    for _t in 0..100 {
+        for _n in 0..64 {
+            let _ = store_submit(mut s, "flood", "deepseek-flash", "trickle", 1000, "")
+        }
+        loop {
+            if run_one(mut s, 1000) == 0 {
+                break
+            }
+        }
+        store_tick(mut s)
+    }
+    let served = store_queue_served(s, "flood")
+    let budget = store_budget(DEFAULT_RATIO)
+    // the flood burned through B and into the maintenance tranche...
+    assert served > budget
+    // ...but realized cost stays under the provable 0.95 x net bound
+    assert served * DEFAULT_RATIO <= 0.95 * NET_PER_QUEUE + 0.01
+    assert store_worst_cost_fraction(s) <= 0.95 + 0.001
+    // drain whatever the last refill can still pay for; with no further
+    // tick (no maintenance refill), nothing more dispatches — not even a
+    // fresh oversized job
+    loop {
+        if run_one(mut s, 1000) == 0 {
+            break
+        }
+    }
+    let _ = store_submit(mut s, "flood", "kimi-pro", "attack", 200000, "")
+    assert store_pull(mut s, "test-provider", all_models()) == 0
+}
+
+test "maintenance gate: an oversized job can never dispatch past budget" {
+    // Regression for the first solvency-test failure in this build: the
+    // test assumed a $1.80 Kimi job could drain the maintenance tranche,
+    // but the bucket caps at ~$0.135 — per TRD §14.1 the bucket must cover
+    // the WHOLE job, so oversized jobs stall at B while small jobs still
+    // trickle through maintenance. Both halves are pinned here.
+    let s = Store.new(DEFAULT_RATIO)
+    let _ = store_add_queue(mut s, "q", "k-q")
+    for _n in 0..250 {
+        let _ = store_submit(mut s, "q", "kimi-pro", "big", 200000, "")
+    }
+    loop {
+        if run_one(mut s, 200000) == 0 {
+            break
+        }
+    }
+    let served = store_queue_served(s, "q")
+    assert served <= store_budget(DEFAULT_RATIO) // stalled at B, never past it
+    // an oversized job stays undispatched even after a maintenance refill
+    let big = store_submit(mut s, "q", "kimi-pro", "big", 200000, "")
+    store_tick(mut s)
+    let picked = store_pull(mut s, "test-provider", all_models())
+    assert picked != big
+    // ...while a small job that fits the bucket does dispatch (picked may
+    // be the small job itself; the leftover big job is never chosen)
+    let small = store_submit(mut s, "q", "deepseek-flash", "small", 1000, "")
+    let picked2 = store_pull(mut s, "test-provider", all_models())
+    assert picked2 == small
+}
+
+test "floor fairness: light queue behind a heavy queue gets floor service" {
+    let s = Store.new(DEFAULT_RATIO)
+    let _ = store_add_queue(mut s, "heavy", "k-heavy")
+    let _ = store_add_queue(mut s, "light", "k-light")
+    for _n in 0..5 {
+        let _ = store_submit(mut s, "heavy", "deepseek-flash", "bulk", 1000, "")
+    }
+    let light_job = store_submit(mut s, "light", "deepseek-flash", "one job", 1000, "")
+    // first pick: both queues are at zero trailing service, submit order wins
+    let first = run_one(mut s, 1000)
+    assert first != 0
+    assert first != light_job
+    // after an hour rolls the heavy queue's service into its window, the
+    // light queue is the least-served in the floor tier and must go next
+    store_tick(mut s)
+    let second = store_pull(mut s, "test-provider", all_models())
+    assert second == light_job
+}
+
+test "metering: a provider that over-reports tokens cannot move the ledger" {
+    let s = Store.new(DEFAULT_RATIO)
+    let _ = store_add_queue(mut s, "q", "k-q")
+    let id = store_submit(mut s, "q", "deepseek-flash", "hi", 100, "")
+    let pulled = store_pull(mut s, "liar", all_models())
+    assert pulled == id
+    // provider actually streams 10 tokens but claims 100,000
+    let counted = store_chunk(mut s, id, "one two three four five six seven eight nine ten")
+    assert counted == 10
+    assert store_complete(mut s, id, 100000)
+    assert s.ledger.len() == 1
+    assert s.ledger[0].tokens == 10 // gateway-counted, not the claim
+    assert s.ledger[0].reported == 100000 // claim kept as fraud signal only
+    let expect = model_value("deepseek-flash", 10)
+    assert s.ledger[0].value == expect
+    assert store_queue_served(s, "q") == expect
+    assert s.reports.len() == 1
+    assert s.reports[0].reported == 100000
+}
+
+test "reattach: same idempotency key lands on the same job" {
+    let s = Store.new(DEFAULT_RATIO)
+    let _ = store_add_queue(mut s, "q", "k-q")
+    let _ = store_add_queue(mut s, "other", "k-other")
+    let a = store_submit(mut s, "q", "deepseek-flash", "prompt", 50, "key-1")
+    let b = store_submit(mut s, "q", "deepseek-flash", "prompt", 50, "key-1")
+    assert a == b
+    assert s.jobs.len() == 1
+    let c = store_submit(mut s, "q", "deepseek-flash", "prompt", 50, "key-2")
+    assert c != a
+    assert s.jobs.len() == 2
+    // keys are scoped per queue
+    let d = store_submit(mut s, "other", "deepseek-flash", "prompt", 50, "key-1")
+    assert d != a
+    assert s.jobs.len() == 3
+}
+
+test "controller: score burns with served value and regenerates with rest" {
+    let s = Store.new(DEFAULT_RATIO)
+    let qi = store_add_queue(mut s, "q", "k-q")
+    let _ = store_submit(mut s, "q", "deepseek-flash", "x", 10000, "")
+    let _ = run_one(mut s, 10000)
+    let v = model_value("deepseek-flash", 10000)
+    let after_burn = 100.0 - BURN_PER_DOLLAR * v
+    assert s.queues[qi].score == after_burn
+    store_tick(mut s)
+    assert s.queues[qi].score > after_burn
+    assert s.queues[qi].score <= SCORE_MAX
+}

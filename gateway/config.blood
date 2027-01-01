@@ -1,0 +1,50 @@
+namespace standby_gateway
+
+// Standby gateway configuration (TRD §2.4-2.6, §14).
+// All controller constants live here, in one module, per the milestone spec.
+// Defaults are the $250 standard-price values from PHASE0-MODEL.md.
+
+// --- solvency controller (TRD §2.5, as amended Dec 31, 2026) ---
+pub const NET_PER_QUEUE: f64 = 242.45 // net revenue per queue after Stripe, $250 price
+pub const SAFETY_FACTOR: f64 = 0.80 // B = SAFETY_FACTOR * NET / blended cost ratio
+pub const DEFAULT_RATIO: f64 = 0.55 // blended supply cost ratio (Phase 0, Flex-class)
+pub const MAINT_FRACTION: f64 = 0.15 // maintenance tranche <= 15% of net revenue
+pub const MAINT_WORST_RATIO: f64 = 0.75 // maintenance sized at worst-case cost ratio
+pub const MONTH_HOURS: f64 = 720.0
+
+// --- priority score (TRD §2.4) ---
+pub const BURN_PER_DOLLAR: f64 = 2.5 // priority points burned per $1 of list value served
+pub const REGEN_PER_HOUR: f64 = 4.545454545454546 // 100 points per 22h
+pub const SCORE_MAX: f64 = 100.0
+
+// --- floor (TRD §2.3 rule 2, §2.5 amendment, §13.6) ---
+pub const FLOOR_DIVISOR: f64 = 720.0 // floor value rate = B / 720 per hour
+pub const FLOOR_WINDOW: u64 = 60 // trailing window (hours) for floor-deficit measurement
+pub const FLOOR_DEFICIT_CAP_HOURS: f64 = 10.0 // deficit capped at 10h of floor rate
+
+// --- admission (TRD §2.1) ---
+pub const CONCURRENCY_CAP: u64 = 4 // per-queue in-flight jobs
+
+// --- model table (TRD §2.6): blended list price, $ per 1M tokens ---
+// Seeded with the spike models (queuecore). Versioned config in production.
+pub fn model_price(name: str) -> f64 {
+    if name == "deepseek-flash" {
+        return 1.50
+    }
+    if name == "glm-5.3" {
+        return 3.00
+    }
+    if name == "kimi-pro" {
+        return 9.00
+    }
+    0.0
+}
+
+pub fn model_known(name: str) -> bool {
+    model_price(name) > 0.0
+}
+
+// Weighted value of `tokens` generated tokens at the model's list price.
+pub fn model_value(name: str, tokens: u64) -> f64 {
+    tokens.to_f64() * model_price(name) / 1000000.0
+}

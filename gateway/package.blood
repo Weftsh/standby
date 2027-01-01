@@ -1,0 +1,5 @@
+Package {
+    name: "standby_gateway"
+    version: "0.1.0"
+    entry: "standby_gateway.main"
+}
