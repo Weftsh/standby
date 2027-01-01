@@ -59,7 +59,7 @@ data: [DONE]
 {"tick": 0, "queues": 2, "jobs": 3, "ledger_entries": 3, "providers": 1, "worst_cost_fraction": 9.527737677871727e-8}
 == 10. leave one job queued and one in-flight, then kill -9 ==
 {"id": 4, "object": "job", "status": "running", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "value_cents": 0, "result": null}
-server killed (pid was 16221)
+server killed (pid was 16946)
 == 11. restart: state, ledger, keys and revocation all survive ==
 standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
 state restored from /home/hatch/workspace/standby-wt-oauth/gateway/tools/.smoke-data: 2 queue(s), 5 job(s), 3 ledger entries, next event seq 15
@@ -126,7 +126,7 @@ mock-oauth: google token: code mock-google-7 exchanged -> mock-at-google-8
 mock-oauth: google userinfo -> {'sub': 'g-888', 'email': 'dev@example.com', 'email_verified': False, 'name': 'Copy Cat'}
 {"user": {"id": 2, "email": "", "display_name": "Copy Cat"}, "identities": [{"provider": "google", "subject": "g-888"}], "queues": []}
 == 18. queue membership: provisioning with an OAuth owner ==
-{"queue": "portalq", "api_key": "sk-standby-72fccb6180d784fba2716dc78bc88545e077faa511d11c52", "owner_user_id": 1}
+{"queue": "portalq", "api_key": "sk-standby-3fc701f154345c4c48ce076afaf8c31d2cf2f05323339e13", "owner_user_id": 1}
 {"user": {"id": 1, "email": "dev@example.com", "display_name": "Dev One"}, "identities": [{"provider": "github", "subject": "424242"}, {"provider": "google", "subject": "g-777"}], "queues": [{"queue": "portalq", "role": "owner"}]}
 == 19. OAuth session survives kill -9; logout revokes ==
 standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
