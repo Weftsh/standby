@@ -418,5 +418,21 @@
       </div>
     </footer>
 
-  </body>
+  <script>
+  // Ad attribution: carry the campaign tag from this page's URL into the
+  // Stripe checkout as client_reference_id, so every deposit in Stripe
+  // shows which ad angle produced it. No cookies, no storage.
+  (function () {
+    var params = new URLSearchParams(window.location.search);
+    var ref = params.get('utm_campaign') || params.get('ref') || '';
+    ref = ref.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+    if (!ref) return;
+    var links = document.querySelectorAll('a[href^="https://buy.stripe.com/"]');
+    for (var i = 0; i < links.length; i++) {
+      var href = links[i].getAttribute('href');
+      links[i].setAttribute('href', href + (href.indexOf('?') === -1 ? '?' : '&') + 'client_reference_id=' + encodeURIComponent(ref));
+    }
+  })();
+</script>
+</body>
 </html>
