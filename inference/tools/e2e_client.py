@@ -23,9 +23,13 @@ import time
 import urllib.parse
 
 
-def conn_for(base):
-    p = urllib.parse.urlsplit(base)
-    return http.client.HTTPConnection(p.hostname, p.port or 80, timeout=60)
+def full_path(base, path):
+    """Join a base URL (which may carry a path prefix like /v1, as
+    STANDBY_BACKEND_URL does) with a route path. Dropping the prefix
+    was a real bug here — every backend call 404'd — so all helpers
+    funnel through this one join."""
+    prefix = urllib.parse.urlsplit(base).path.rstrip("/")
+    return prefix + path
 
 
 def post_json(base, path, payload, headers=None, timeout=60):
@@ -36,7 +40,8 @@ def post_json(base, path, payload, headers=None, timeout=60):
         h = {"Content-Type": "application/json"}
         if headers:
             h.update(headers)
-        conn.request("POST", path, body=json.dumps(payload), headers=h)
+        conn.request("POST", full_path(base, path),
+                     body=json.dumps(payload), headers=h)
         resp = conn.getresponse()
         raw = resp.read().decode("utf-8", "replace")
         return resp.status, (json.loads(raw) if raw else {})
@@ -48,7 +53,7 @@ def get_json(base, path, headers=None):
     p = urllib.parse.urlsplit(base)
     conn = http.client.HTTPConnection(p.hostname, p.port or 80, timeout=15)
     try:
-        conn.request("GET", path, headers=headers or {})
+        conn.request("GET", full_path(base, path), headers=headers or {})
         resp = conn.getresponse()
         raw = resp.read().decode("utf-8", "replace")
         return resp.status, (json.loads(raw) if raw else {})
@@ -63,7 +68,7 @@ def cmd_stream(base, key, model, prompt, idem):
                "messages": [{"role": "user", "content": prompt}],
                "stream": True, "max_tokens": 1024}
     try:
-        conn.request("POST", "/v1/chat/completions",
+        conn.request("POST", full_path(base, "/v1/chat/completions"),
                      body=json.dumps(payload),
                      headers={"Content-Type": "application/json",
                               "Authorization": f"Bearer {key}",

@@ -3,3 +3,6 @@ gateway/standby_gateway
 gateway/data/
 gateway/tools/.smoke-data/
 gateway/tools/.smoke-flow
+# Inference e2e process logs (the evidence log itself is committed)
+inference/tools/.e2e-*.log
+__pycache__/
