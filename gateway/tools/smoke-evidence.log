@@ -58,7 +58,7 @@ data: [DONE]
 {"tick": 0, "queues": 2, "jobs": 3, "ledger_entries": 3, "providers": 1, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 9.527737677871727e-8, "gateway_tokens_total": 21, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0}}
 == 10. leave one job queued and one in-flight, then kill -9 ==
 {"id": 4, "object": "job", "status": "running", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "value_cents": 0, "result": null}
-server killed (pid was 8341)
+server killed (pid was 21157)
 == 11. restart: state, ledger, keys and revocation all survive ==
 NOTICE:  relation "standby_events" already exists, skipping
 NOTICE:  relation "standby_snapshots" already exists, skipping
@@ -211,7 +211,7 @@ mock-oauth: google token: code mock-google-7 exchanged -> mock-at-google-8
 mock-oauth: google userinfo -> {'sub': 'g-888', 'email': 'dev@example.com', 'email_verified': False, 'name': 'Copy Cat'}
 {"user": {"id": 2, "email": "", "display_name": "Copy Cat"}, "identities": [{"provider": "google", "subject": "g-888"}], "queues": []}
 == 23. queue membership: provisioning with an OAuth owner ==
-{"queue": "portalq", "api_key": "sk-standby-b1a46cf5bb6c70bba792e8e7b4acfede7b33e38f190a918d", "owner_user_id": 1}
+{"queue": "portalq", "api_key": "sk-standby-fbd7839490a2b65262982a27adbabe7658d5b5a15d208084", "owner_user_id": 1}
 {"user": {"id": 1, "email": "dev@example.com", "display_name": "Dev One"}, "identities": [{"provider": "github", "subject": "424242"}, {"provider": "google", "subject": "g-777"}], "queues": [{"queue": "portalq", "role": "owner"}]}
 == 24. OAuth session survives kill -9; logout revokes ==
 NOTICE:  relation "standby_events" already exists, skipping
@@ -288,4 +288,57 @@ stub provider finished: 1 job(s)
 {"tick": 0, "queues": 5, "jobs": 11, "ledger_entries": 11, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 2.7222107651062076e-7, "gateway_tokens_total": 73, "cached_tokens_total": 1234, "cached_tokens_by_queue": {"smoke": 1234, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0}}
 {"ok": true, "gateway_tokens": 2, "value_cents": 0}
 {"tick": 0, "queues": 5, "jobs": 12, "ledger_entries": 12, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 2.7902660342338623e-7, "gateway_tokens_total": 75, "cached_tokens_total": 1000001233, "cached_tokens_by_queue": {"smoke": 1000001233, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0}}
+== 30. portal API: mock-OAuth login, /portal/api/me, credential separation ==
+mock-oauth: persona set for github: {'subject': '424242', 'email': 'dev@example.com', 'email_verified': True, 'name': 'Dev One'}
+mock-oauth: github authorize -> code mock-github-9 (persona 424242)
+mock-oauth: github token: code mock-github-9 exchanged -> mock-at-github-10
+mock-oauth: github userinfo -> {'id': 424242, 'login': 'dev-one', 'name': 'Dev One', 'email': 'dev@example.com', 'email_verified': True}
+{"user": {"id": 1, "email": "dev@example.com", "display_name": "Dev One"}, "identities": [{"provider": "github", "subject": "424242"}, {"provider": "google", "subject": "g-777"}], "queues": [{"queue": "portalq", "role": "owner"}]}
+{"user": {"id": 1, "email": "dev@example.com", "display_name": "Dev One", "created_at": 1798843405}, "identities": [{"provider": "github", "linked": true, "email": "dev@example.com"}, {"provider": "google", "linked": true, "email": "dev@example.com"}], "sessions": [{"id": 2, "created_at": 1798843406, "last_seen_at": 1798843406, "current": false}, {"id": 4, "created_at": 1798843420, "last_seen_at": 1798843420, "current": true}]}
+== 31. portal API: queue creation returns the key once; listing is honest ==
+{"queue": {"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "bce4", "created_at": 1798843420, "revoked": false}]}, "api_key": "sk-standby-40253e78f26ece90ca661eea3f213ec4a93db489ed5ebce4"}
+{"queues": [{"id": "portalq", "name": "portalq", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "8084", "created_at": 1798843406, "revoked": false}]}, {"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "bce4", "created_at": 1798843420, "revoked": false}]}]}
+== 32. portal API: a real completion moves tokens by exactly the gateway count ==
+heartbeat -> 200
+pulled job 13 model=deepseek-flash queue=portal-main
+  chunk 'The queue ' -> gateway counted_total=2
+  chunk 'wait is over: ' -> gateway counted_total=5
+  chunk 'generation complete.' -> gateway counted_total=7
+  complete (reported_tokens=999999) -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
+stub provider finished: 1 job(s)
+{"id": 13, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "portal-main", "gateway_tokens": 7, "reported_tokens": 999999, "value_cents": 0, "result": "The queue wait is over: generation complete."}
+{"queues": [{"id": "portalq", "name": "portalq", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "8084", "created_at": 1798843406, "revoked": false}]}, {"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 7, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "bce4", "created_at": 1798843420, "revoked": false}]}]}
+{"burst_tok_per_sec": null, "floor_tok_per_sec": 91, "median_wait_secs": 0, "queues": 2}
+{"ok": true}
+{"burst_tok_per_sec": 813, "floor_tok_per_sec": 91, "median_wait_secs": 0, "queues": 2}
+== 33. portal API: a second user sees none of the first user's queues ==
+mock-oauth: persona set for github: {'subject': '555555', 'email': 'second@example.com', 'email_verified': True, 'name': 'Second User'}
+mock-oauth: github authorize -> code mock-github-11 (persona 555555)
+mock-oauth: github token: code mock-github-11 exchanged -> mock-at-github-12
+mock-oauth: github userinfo -> {'id': 555555, 'login': 'second-user', 'name': 'Second User', 'email': 'second@example.com', 'email_verified': True}
+{"user": {"id": 3, "email": "second@example.com", "display_name": "Second User"}, "identities": [{"provider": "github", "subject": "555555"}], "queues": []}
+{"queues": []}
+{"burst_tok_per_sec": 813, "floor_tok_per_sec": 91, "median_wait_secs": null, "queues": 0}
+== 34. portal API: viewer gets 403 on revoke; owner's revoke kills the key ==
+NOTICE:  relation "standby_events" already exists, skipping
+NOTICE:  relation "standby_snapshots" already exists, skipping
+NOTICE:  relation "users" already exists, skipping
+NOTICE:  relation "oauth_identities" already exists, skipping
+NOTICE:  relation "sessions" already exists, skipping
+NOTICE:  relation "sessions_user_idx" already exists, skipping
+NOTICE:  relation "queue_members" already exists, skipping
+NOTICE:  relation "queue_members_user_idx" already exists, skipping
+standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
+state restored from Postgres: 6 queue(s), 13 job(s), 13 ledger entries, next event seq 48
+stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
+{"queues": [{"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "viewer", "status": "serving", "priority_score": 100, "tokens_served_this_month": 7, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}, {"user_id": 3, "user": "Second User", "email": "second@example.com", "role": "viewer"}], "keys": [{"id": "1", "suffix": "bce4", "created_at": 1798843420, "revoked": false}]}]}
+{"ok": true, "queue": "portal-main", "revoked": true}
+{"queues": [{"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 7, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}, {"user_id": 3, "user": "Second User", "email": "second@example.com", "role": "viewer"}], "keys": [{"id": "1", "suffix": "bce4", "created_at": 1798843420, "revoked": true}]}, {"id": "portalq", "name": "portalq", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "8084", "created_at": 1798843406, "revoked": false}]}]}
+== 35. portal API: session revocation is scoped to the owner ==
+mock-oauth: github authorize -> code mock-github-13 (persona 555555)
+mock-oauth: github token: code mock-github-13 exchanged -> mock-at-github-14
+mock-oauth: github userinfo -> {'id': 555555, 'login': 'second-user', 'name': 'Second User', 'email': 'second@example.com', 'email_verified': True}
+{"user": {"id": 3, "email": "second@example.com", "display_name": "Second User"}, "identities": [{"provider": "github", "subject": "555555"}], "queues": [{"queue": "portal-main", "role": "viewer"}]}
+{"ok": true, "revoked": 6}
+== 36. portal pages: wired shells, no sample data ==
 == smoke done: ALL ASSERTIONS PASSED ==

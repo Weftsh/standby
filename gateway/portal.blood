@@ -379,7 +379,9 @@ pub fn handle_portal_api(mut s: Server, mut c: Conn, req: str, now_ns: u64, wall
             respond_error(mut c, "404 Not Found", "unknown portal route")
             return
         }
-        let qid = parts[3].clone()
+        // split of "/portal/api/queues/{id}/keys/{key_id}/revoke":
+        // ["", "portal", "api", "queues", id, "keys", key_id, "revoke"]
+        let qid = parts[4].clone()
         let key_id = parts[6].clone()
         let role = oauth_member_role(s.gw, qid, user_id)
         if role.len() == 0 {

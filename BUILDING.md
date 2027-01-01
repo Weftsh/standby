@@ -353,6 +353,91 @@ HTTP is plain `http://` (see the HTTPS-SWAP note in `oauth.blood`);
 production terminates/exchanges over TLS via the `tls.awslc` stack
 or a local TLS proxy before real providers are configured.
 
+## Portal API
+
+The portal's data plane (`gateway/portal.blood`): a session-
+authenticated JSON API under `/portal/api/`. The dashboard and
+settings pages are shells — every value on them is fetched from
+these endpoints at load time; there is no sample data left.
+
+**Auth rule, no exceptions:** the `standby_session` cookie, and
+only the cookie. API keys are never consulted here (a request
+carrying one and no cookie gets 401), and a session cookie never
+authorizes `/v1/*` (the client surface looks up key hashes; a
+cookie is not a key). Both directions are asserted in the smoke
+(phases 20 and 30). Auth is resolved once, before routing, in
+`handle_portal_api`.
+
+| Route | Returns / does |
+|---|---|
+| `GET /portal/api/me` | `{user: {id, email, display_name, created_at}, identities: [{provider, linked, email}], sessions: [{id, created_at, last_seen_at, current}]}` — both providers always listed, linked or not. |
+| `GET /portal/api/queues` | Every queue the caller is a member of (`queue_members`), each with the caller's `role` and the derivations below. Never a full key or a key hash — keys appear as `{id: "1", suffix, created_at, revoked}`. |
+| `GET /portal/api/status` | The Now Serving ticket: `{burst_tok_per_sec, floor_tok_per_sec, median_wait_secs, queues}`. |
+| `POST /portal/api/queues` | Creates a queue owned by the caller (owner membership), name from the JSON body; `201` with the queue plus its first API key, shown **once** (same rule as admin/Stripe provisioning). |
+| `POST /portal/api/queues/{id}/keys/{key_id}/revoke` | Owner/admin only — a viewer gets 403, a non-member 404 (no existence leak). Revokes through the store's existing revocation path; the key then fails `/v1` auth. |
+| `POST /portal/api/sessions/{id}/revoke` | Revokes one of the caller's OTHER sessions (another user's session is a 404). The current session is refused with 400 — that is what `POST /auth/logout` is for. |
+
+**Derivations** (all computed from live store state at request
+time; where the data does not exist the API returns `null` and the
+page renders a dash — it never invents a number):
+
+- **status** — from controller state (TRD §2.4): `maintenance`
+  when the queue has served its whole monthly budget
+  (`served >= budget` — new work is refused until rollover);
+  else `at floor` when the priority score is in the floor-only
+  band (`score < 10`); else `serving`.
+- **speed_now** — `mode: "floor"` for at-floor/maintenance queues:
+  the per-model guaranteed floor in tok/s, i.e. the queue's value
+  floor (monthly budget ÷ 720 h) converted at the model's list
+  price — a value rate, so it is mix-proof (TRD §2.5 amendment).
+  For the hero model at the default ratio that is ≈91 tok/s, NOT
+  the ~180 tok/s marketing figure (which assumes cache-hit
+  economics the gateway does not meter). `mode: "burst"` for
+  serving queues: the fleet's current delivered rate (below),
+  `null` when no live provider reports telemetry.
+- **burst** (`/status` and burst-mode `speed_now`) — the sum of
+  `telemetry.delivered_tok_s_ewma` over providers whose heartbeat
+  is ≤15 s old AND that actually report the field. A live provider
+  whose heartbeat carries no telemetry contributes nothing; if no
+  live provider reports a rate, burst is `null`.
+- **tokens_served_this_month** — the sum of gateway-counted tokens
+  in the ledger for the current controller month (completions
+  whose tick falls in the current 720-tick block; the controller
+  month and the calendar month roll together at deploy time).
+- **median_wait_secs** — the median submit→complete time of jobs
+  on the CALLER's queues completed in the last hour, from runtime
+  submit/done stamps the handlers record (monotonic clock; jobs
+  are not stamped across restarts, so the window simply has less
+  data after one). `null` when nothing completed in the window.
+- **model** — the model of the queue's most recent job; the hero
+  model (`deepseek-flash`) before the queue has run anything.
+- **concurrent_streams** — the per-queue cap (`CONCURRENCY_CAP`)
+  and the live in-flight count.
+
+**Key metadata.** Each queue has exactly one key (the store's key
+model). At provisioning time — all three paths: admin, Stripe,
+portal — the gateway records the key's last-4 suffix and creation
+time on the queue (`Queue.key_suffix` / `created_ns`, persisted as
+trailing fields on the queue event and snapshot line, so older
+records load with empty/0). That is display metadata only; auth
+still uses the hash, and neither the key nor the hash ever leaves
+the server after the one-time reveal.
+
+**Billing gating — OPEN launch decision.** Portal queue creation
+is the portal's own provisioning path and is currently ungated:
+any signed-in user can create a queue and get a working key. The
+deposit/Stripe flow remains the paying-customer path. Whether
+portal-created queues require a deposit (or are capped, or are
+disabled) before launch is Lundin's call, still open — do not
+treat the current ungated behavior as the launch policy.
+
+Checks: unit tests pin the status bands, the month-sum rollover,
+the median wait, the floor conversion, and the burst telemetry
+rule; smoke phases 30–36 exercise the whole API over real HTTP
+(mock-OAuth login, portal + admin provisioning, an exact +7-token
+completion, second-user isolation, viewer 403, key death after
+revoke, session revocation scoping, no-sample-data pages).
+
 ## Portal pages
 
 The gateway serves `portal/` same-origin (allowlist of the five
@@ -360,11 +445,16 @@ assets; anything else under `/portal/` falls through to the auth
 routes and 404s): `GET /portal/login.html`, `/portal/dashboard.html`,
 `/portal/settings.html`, `/portal/portal.css`, `/portal/portal.js`,
 read from `STANDBY_PORTAL_DIR` (default `../portal` relative to the
-gateway working directory). The pages are sample-data skeletons —
-their footers say so — and only the login flow is real: the sign-in
-buttons link `/auth/github/start` and `/auth/google/start` on the
-same origin. Wiring the dashboard/settings pages to live data is
-later work.
+gateway working directory). The pages are shells over the Portal
+API above: `portal.js` fetches on load, renders loading and empty
+states, and redirects to the login page on any 401. The login
+page's sign-in buttons link `/auth/github/start` and
+`/auth/google/start` on the same origin, and an already-signed-in
+visitor is forwarded straight to the dashboard. Elements the API
+does not back were removed rather than left as placeholders —
+identity Unlink, Invite member, Edit profile, a standalone Create
+key (keys are minted with their queue), the settings Plan row, and
+the keys' Last used column; see `portal/INVENTORY.md`.
 
 ## Inference service (Provider #0)
 

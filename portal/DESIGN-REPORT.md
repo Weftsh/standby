@@ -77,3 +77,43 @@ on the dashboard status ticket.
 - `portal/portal.css` — shared styles, brand variables from index.html
 - `portal/portal.js` — one script: placeholder-click toast, nothing else
 - `portal/login.html`, `portal/dashboard.html`, `portal/settings.html`
+
+---
+
+## Wiring addendum (2027-01-01) — the portal is live
+
+The skeleton above is now wired to the gateway's `/portal/api/`
+(see BUILDING.md "Portal API"). What changed, in unslop terms:
+
+- **Values preserved, sources changed.** Every label from the
+  inventory still exists with the same meaning; each value now
+  comes from the API at load time. The layout system, spacing
+  scale (new CSS uses only 8/12/16/24 from the scale), tabular
+  numbers, and contrast rules are unchanged. Two new components
+  were added in the same system: the inline new-queue form and the
+  dashed one-time key-reveal panel (the ticket's dashed border,
+  reused).
+- **Sample values replaced by real derivations.** The ticket's
+  floor is the gateway's real guaranteed floor for the hero model
+  (≈91 tok/s at list price), NOT the sample's 180 tok/s — the
+  sample number assumed cache-hit economics the gateway does not
+  meter, and showing it would have been inventing a number. Burst
+  and median wait show a dash until real telemetry/completions
+  exist. The plan strip's pricing line became a live queue count
+  (no per-user plan state exists in the API).
+- **Dropped, flagged in INVENTORY.md:** identity Unlink, Invite
+  member, Edit profile, standalone Create key, the settings Plan
+  row, the keys' Last used column, and session device/location
+  strings — none has data behind it, so none is rendered.
+- **Flagged earlier, now resolved by wiring:** the masked-key
+  format (flag 2 above) is reconciled to the real key shape —
+  `sk-standby-••••••••{last 4}`, suffix recorded at provisioning.
+  The median-wait question (flag 1) is moot in the portal: the
+  ticket shows the measured median or a dash, never a published
+  constant. Provider brand glyphs (flag 3) remain text-only.
+- **Not verified visually:** this pass was verified over real HTTP
+  (smoke phases 30–36 assert the served pages and every API field
+  the pages render) and by `node --check` on portal.js, but no
+  browser screenshot pass was run in the wiring worktree — pixel
+  review at desktop + 360px is still owed, same caveat as the
+  original skeleton.

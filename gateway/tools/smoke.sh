@@ -615,4 +615,132 @@ assert_contains "$OUT" '"cached_tokens_total": 1000001233' "advisory total is th
 SERVED_AFTER=$(curl -s "$BASE/v1/queue/status" -H "$KEY" | json_field "['served_cents']")
 [ "$SERVED_AFTER" = "$SERVED_BEFORE" ] || fail "served_cents moved under cached claims: $SERVED_BEFORE -> $SERVED_AFTER (both jobs are sub-cent at gateway value; the exact f64 invariant is pinned by the unit test)"
 
+say "== 30. portal API: mock-OAuth login, /portal/api/me, credential separation =="
+JAR6=$(mktemp); JAR7=$(mktemp); JAR8=$(mktemp)
+set_persona '{"provider": "github", "subject": "424242", "email": "dev@example.com", "email_verified": true, "name": "Dev One"}'
+ME=$(oauth_login_flow "$JAR6" github); say "$ME"
+OUT=$(curl -s -b "$JAR6" "$BASE/portal/api/me"); say "$OUT"
+assert_contains "$OUT" "\"user\": {\"id\": $UID1" "portal api me is the mock user"
+assert_contains "$OUT" '"email": "dev@example.com"' "portal api me email"
+assert_contains "$OUT" '"provider": "github", "linked": true' "github identity linked in portal api"
+assert_contains "$OUT" '"provider": "google", "linked": true' "google identity linked in portal api (phase 22)"
+assert_contains "$OUT" '"current": true' "current session flagged"
+CODE=$(http_code "$BASE/portal/api/me" -H "$KEY")
+expect_code 401 "$CODE" "an API key does not open the portal API"
+CODE=$(http_code "$BASE/portal/api/queues")
+expect_code 401 "$CODE" "portal API without any credential"
+CODE=$(http_code "$BASE/v1/queue/status" -b "$JAR6")
+expect_code 401 "$CODE" "a session cookie does not authorize the API (portal jar)"
+
+say "== 31. portal API: queue creation returns the key once; listing is honest =="
+OUT=$(curl -s -b "$JAR6" -X POST "$BASE/portal/api/queues" -H "Content-Type: application/json" -d '{"name": "portal-main"}'); say "$OUT"
+assert_contains "$OUT" '"name": "portal-main"' "portal-created queue echoes its name"
+assert_contains "$OUT" '"role": "owner"' "creator is the owner"
+PKEY=$(printf '%s' "$OUT" | json_field "['api_key']")
+[ -n "$PKEY" ] && [ "$PKEY" != "None" ] || fail "portal queue creation returned no api_key"
+PKEYH="Authorization: Bearer $PKEY"
+SUFFIX=$(printf '%s' "$PKEY" | tail -c 4)
+QUEUES=$(curl -s -b "$JAR6" "$BASE/portal/api/queues"); say "$QUEUES"
+assert_contains "$QUEUES" '"id": "portal-main"' "portal-created queue listed"
+assert_contains "$QUEUES" '"id": "portalq"' "admin-provisioned owned queue (phase 23) listed too"
+assert_contains "$QUEUES" "\"suffix\": \"$SUFFIX\"" "listed key suffix matches the issued key's last 4"
+assert_contains "$QUEUES" '"tokens_served_this_month": 0' "fresh queue has served 0 tokens this month"
+assert_contains "$QUEUES" '"status": "serving"' "fresh queue is serving"
+assert_contains "$QUEUES" '"priority_score": 100' "fresh queue priority score"
+assert_contains "$QUEUES" '"concurrent_streams": {"cap": 4, "in_flight": 0}' "stream cap + in-flight"
+assert_contains "$QUEUES" '"revoked": false' "fresh key is not revoked"
+case "$QUEUES" in *"sk-standby-"*) fail "portal API leaked a full API key";; esac
+CODE=$(http_code -b "$JAR6" -X POST "$BASE/portal/api/queues" -H "Content-Type: application/json" -d '{"name": "Bad Name!"}')
+expect_code 400 "$CODE" "invalid queue name rejected"
+CODE=$(http_code -b "$JAR6" -X POST "$BASE/portal/api/queues" -H "Content-Type: application/json" -d '{"name": "portal-main"}')
+expect_code 409 "$CODE" "duplicate queue name rejected"
+CODE=$(http_code "$BASE/v1/queue/status" -H "$PKEYH")
+expect_code 200 "$CODE" "portal-issued key authenticates on /v1"
+
+say "== 32. portal API: a real completion moves tokens by exactly the gateway count =="
+JOBP=$(curl -s -X POST "$BASE/v1/jobs" -H "$PKEYH" -H "Content-Type: application/json" -d '{"model": "deepseek-flash", "prompt": "portal wire test", "max_tokens": 64}' | json_field "['id']")
+[ -n "$JOBP" ] && [ "$JOBP" != "None" ] || fail "portal queue job submit failed"
+python3 tools/stub_provider.py "$BASE" 1 >>"$LOG" 2>&1 &
+PROVIDER_PID=$!
+wait "$PROVIDER_PID" || fail "stub provider run (portal queue job)"
+OUT=$(curl -s "$BASE/v1/jobs/$JOBP" -H "$PKEYH"); say "$OUT"
+assert_contains "$OUT" '"status": "completed"' "portal queue job completed"
+assert_contains "$OUT" '"gateway_tokens": 7' "portal queue job metered at 7"
+QUEUES=$(curl -s -b "$JAR6" "$BASE/portal/api/queues"); say "$QUEUES"
+TOK=$(printf '%s' "$QUEUES" | python3 -c "import sys,json; d=json.load(sys.stdin); print([q['tokens_served_this_month'] for q in d['queues'] if q['id']=='portal-main'][0])")
+[ "$TOK" = "7" ] || fail "portal-main tokens_served_this_month is $TOK, expected exactly 7"
+STATUS=$(curl -s -b "$JAR6" "$BASE/portal/api/status"); say "$STATUS"
+assert_contains "$STATUS" '"floor_tok_per_sec": 91' "status floor is the hero model's guaranteed rate"
+assert_contains "$STATUS" '"burst_tok_per_sec": null' "stub heartbeat carries no telemetry: burst stays null, not 0"
+MED=$(printf '%s' "$STATUS" | json_field "['median_wait_secs']")
+[ "$MED" != "None" ] || fail "median wait must be a real number after a completion"
+OUT=$(curl -s -X POST "$BASE/internal/heartbeat" -H "Content-Type: application/json" -d '{"provider_id": "portal-tele", "models": ["deepseek-flash"], "telemetry": {"deepseek-flash": {"delivered_tok_s_ewma": 812.7}}}'); say "$OUT"
+STATUS=$(curl -s -b "$JAR6" "$BASE/portal/api/status"); say "$STATUS"
+assert_contains "$STATUS" '"burst_tok_per_sec": 813' "burst is the reported telemetry rate, rounded"
+QUEUES=$(curl -s -b "$JAR6" "$BASE/portal/api/queues")
+assert_contains "$QUEUES" '"tok_per_sec": 813, "mode": "burst"' "queue speed_now shows the fleet burst"
+
+say "== 33. portal API: a second user sees none of the first user's queues =="
+set_persona '{"provider": "github", "subject": "555555", "email": "second@example.com", "email_verified": true, "name": "Second User"}'
+ME=$(oauth_login_flow "$JAR7" github); say "$ME"
+UIDB=$(printf '%s' "$ME" | json_field "['user']['id']")
+[ -n "$UIDB" ] && [ "$UIDB" != "$UID1" ] || fail "second mock user did not get a distinct account"
+OUT=$(curl -s -b "$JAR7" "$BASE/portal/api/queues"); say "$OUT"
+assert_contains "$OUT" '"queues": []' "second user has no queues"
+case "$OUT" in *portal-main*) fail "second user can see the first user's queue";; esac
+STATUS=$(curl -s -b "$JAR7" "$BASE/portal/api/status"); say "$STATUS"
+assert_contains "$STATUS" '"median_wait_secs": null' "no completions for this user: median wait is null, not invented"
+assert_contains "$STATUS" '"queues": 0' "status counts zero queues for the second user"
+CODE=$(http_code -b "$JAR7" -X POST "$BASE/portal/api/queues/portal-main/keys/1/revoke")
+expect_code 404 "$CODE" "non-member revoke is a 404 (no existence leak)"
+
+say "== 34. portal API: viewer gets 403 on revoke; owner's revoke kills the key =="
+psql_smoke -q -c "INSERT INTO queue_members (queue_id, user_id, role) VALUES ('portal-main', $UIDB, 'viewer')" || fail "could not insert the viewer membership fixture"
+kill_server
+start_server ""
+OUT=$(curl -s -b "$JAR7" "$BASE/portal/api/queues"); say "$OUT"
+assert_contains "$OUT" '"id": "portal-main"' "viewer sees the shared queue after restart (memberships load at boot)"
+assert_contains "$OUT" '"role": "viewer"' "viewer role reported"
+CODE=$(http_code -b "$JAR7" -X POST "$BASE/portal/api/queues/portal-main/keys/1/revoke")
+expect_code 403 "$CODE" "viewer cannot revoke keys"
+CODE=$(http_code "$BASE/v1/queue/status" -H "$PKEYH")
+expect_code 200 "$CODE" "key still alive after the viewer's attempt"
+OUT=$(curl -s -b "$JAR6" -X POST "$BASE/portal/api/queues/portal-main/keys/1/revoke"); say "$OUT"
+assert_contains "$OUT" '"revoked": true' "owner revoke succeeds"
+CODE=$(http_code "$BASE/v1/queue/status" -H "$PKEYH")
+expect_code 401 "$CODE" "revoked key fails /v1 auth"
+QUEUES=$(curl -s -b "$JAR6" "$BASE/portal/api/queues"); say "$QUEUES"
+assert_contains "$QUEUES" '"revoked": true' "queue listing shows the key revoked"
+TOK=$(printf '%s' "$QUEUES" | python3 -c "import sys,json; d=json.load(sys.stdin); print([q['tokens_served_this_month'] for q in d['queues'] if q['id']=='portal-main'][0])")
+[ "$TOK" = "7" ] || fail "tokens_served_this_month did not survive the restart: $TOK"
+
+say "== 35. portal API: session revocation is scoped to the owner =="
+ME=$(oauth_login_flow "$JAR8" github); say "$ME"
+ME7=$(curl -s -b "$JAR7" "$BASE/portal/api/me")
+SID_OTHER=$(printf '%s' "$ME7" | python3 -c "import sys,json; d=json.load(sys.stdin); print([s['id'] for s in d['sessions'] if not s['current']][0])")
+SID_CUR=$(printf '%s' "$ME7" | python3 -c "import sys,json; d=json.load(sys.stdin); print([s['id'] for s in d['sessions'] if s['current']][0])")
+OUT=$(curl -s -b "$JAR7" -X POST "$BASE/portal/api/sessions/$SID_OTHER/revoke"); say "$OUT"
+assert_contains "$OUT" '"ok": true' "revoking an own other session works"
+CODE=$(http_code -b "$JAR8" "$BASE/portal/api/me")
+expect_code 401 "$CODE" "the revoked session is dead"
+MEA=$(curl -s -b "$JAR6" "$BASE/portal/api/me")
+SID_A=$(printf '%s' "$MEA" | python3 -c "import sys,json; d=json.load(sys.stdin); print([s['id'] for s in d['sessions'] if s['current']][0])")
+CODE=$(http_code -b "$JAR7" -X POST "$BASE/portal/api/sessions/$SID_A/revoke")
+expect_code 404 "$CODE" "another user's session is a 404, not revocable"
+CODE=$(http_code -b "$JAR7" -X POST "$BASE/portal/api/sessions/$SID_CUR/revoke")
+expect_code 400 "$CODE" "the current session cannot be revoked here (logout exists)"
+CODE=$(http_code -b "$JAR7" "$BASE/portal/api/me")
+expect_code 200 "$CODE" "own current session untouched"
+
+say "== 36. portal pages: wired shells, no sample data =="
+BODY=$(curl -s "$BASE/portal/dashboard.html")
+assert_contains "$BODY" "portal.js" "dashboard loads the data plane"
+case "$BODY" in *"Sample data"*|*"agents-main"*|*"SAMPLE"*) fail "dashboard still carries sample data";; esac
+BODY=$(curl -s "$BASE/portal/settings.html")
+case "$BODY" in *"Sample data"*|*"alex@northwind"*) fail "settings still carries sample data";; esac
+BODY=$(curl -s "$BASE/portal/portal.js")
+assert_contains "$BODY" "/portal/api/queues" "portal.js reads the queues API"
+assert_contains "$BODY" "/portal/api/status" "portal.js reads the status API"
+rm -f "$JAR6" "$JAR7" "$JAR8"
+
 say "== smoke done: ALL ASSERTIONS PASSED =="
