@@ -1,0 +1,565 @@
+namespace standby_gateway
+
+// Persistence for the Standby gateway (milestone 2).
+//
+// Design: an append-only event log plus periodic full-state snapshots.
+// Every durable mutation appends one tab-separated, backslash-escaped
+// line to <data_dir>/events.log, fsynced before the mutation's response
+// goes out. After `every` events the whole store is written to
+// <data_dir>/snapshot.txt via an atomic rename and the log is truncated;
+// events carry sequence numbers, and replay skips anything at or below
+// the snapshot's seq, so a crash between the snapshot and the truncate
+// is harmless. Boot = load snapshot (if any), replay newer log lines,
+// then store_recover(): jobs that were RUNNING at kill time return to
+// QUEUED with partial metering discarded — never lost, never
+// double-charged (the ledger entry is written only by the completion
+// event, which a killed job never emitted).
+//
+// Chunks are NOT events: a completion event carries the final
+// gateway-counted totals and the accumulated result text.
+//
+// Serialization below is pure and unit-tested; the Fs wrappers are thin.
+
+// ---------- escaping & field splitting ----------
+
+// Field values are escaped so arbitrary prompt/result text survives a
+// tab-separated, one-event-per-line format: \\, \t, \n, \r.
+fn esc(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 92 {
+            out.push_str("\\\\")
+        } else if c == 9 {
+            out.push_str("\\t")
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn unesc(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 92 && i + 1 < s.len() {
+            let n = s.byte(i + 1)
+            if n == 116 {
+                out.push_byte(9)
+            } else if n == 110 {
+                out.push_byte(10)
+            } else if n == 114 {
+                out.push_byte(13)
+            } else {
+                out.push_byte(n)
+            }
+            i += 2
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn split_on(s: str, sep: u8) -> Vec<str> {
+    let v = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == sep {
+            v.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    v.push(s[start..s.len()].clone())
+    v
+}
+
+fn f_u64(f: Vec<str>, i: u64) -> u64 {
+    if i < f.len() { std.num.parse_u64(f[i]) ?? 0 } else { 0 }
+}
+
+fn f_f64(f: Vec<str>, i: u64) -> f64 {
+    if i < f.len() { std.num.parse_f64(f[i]) ?? 0.0 } else { 0.0 }
+}
+
+// Escaped string field (unescaped on read).
+fn f_str(f: Vec<str>, i: u64) -> str {
+    if i < f.len() { unesc(f[i]) } else { "".clone() }
+}
+
+// Raw field (numbers, kinds, hex hashes — never escaped at write time).
+fn f_raw(f: Vec<str>, i: u64) -> str {
+    if i < f.len() { f[i].clone() } else { "".clone() }
+}
+
+// ---------- event bodies (persist_note prepends the seq) ----------
+
+pub fn ev_queue_body(id: str, key_hash: str, budget: f64, maint_rate: f64) -> str {
+    "queue\t${esc(id)}\t${key_hash}\t${budget}\t${maint_rate}"
+}
+
+pub fn ev_revoke_body(queue_id: str) -> str {
+    "revoke\t${esc(queue_id)}"
+}
+
+pub fn ev_submit_body(j: Job) -> str {
+    "submit\t${esc(j.queue_id)}\t${esc(j.model)}\t${j.max_tokens}\t${esc(j.idem_key)}\t${esc(j.prompt)}"
+}
+
+pub fn ev_pull_body(job_id: u64, provider_id: str) -> str {
+    "pull\t${job_id}\t${esc(provider_id)}"
+}
+
+pub fn ev_complete_body(j: Job) -> str {
+    "complete\t${j.id}\t${j.got_tokens}\t${j.reported_tokens}\t${esc(j.result)}"
+}
+
+pub fn ev_tick_body() -> str {
+    "tick"
+}
+
+// Apply one log line ("<seq>\t<kind>\t...") to the store. Returns the
+// event's seq, or 0 for a malformed/unknown line (skipped, never fatal:
+// a torn final write at crash time must not brick recovery).
+pub fn store_apply_event(mut s: Store, line: str) -> u64 {
+    let f = split_on(line, 9)
+    if f.len() < 2 {
+        return 0
+    }
+    let seq = std.num.parse_u64(f[0]) ?? 0
+    let kind = f[1]
+    if kind == "queue" {
+        let _ = store_add_queue_full(mut s, f_str(f, 2), f_raw(f, 3), f_f64(f, 4), f_f64(f, 5))
+    } else if kind == "revoke" {
+        let _ = store_revoke_queue(mut s, f_str(f, 2))
+    } else if kind == "submit" {
+        let _ = store_submit(mut s, f_str(f, 2), f_str(f, 3), f_str(f, 6), f_u64(f, 4), f_str(f, 5))
+    } else if kind == "pull" {
+        let _ = store_replay_pull(mut s, f_u64(f, 2), f_str(f, 3))
+    } else if kind == "complete" {
+        let _ = store_replay_complete(mut s, f_u64(f, 2), f_u64(f, 3), f_str(f, 5), f_u64(f, 4))
+    } else if kind == "tick" {
+        store_tick(mut s)
+    } else {
+        return 0
+    }
+    seq
+}
+
+// ---------- snapshots ----------
+
+pub fn snapshot_text(s: Store, seq: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("standby-snapshot\t1\n")
+    out.push_str("seq\t${seq}\n")
+    out.push_str("ratio\t${s.ratio}\n")
+    out.push_str("tick\t${s.tick}\n")
+    out.push_str("next\t${s.next_id}\n")
+    for qi in 0..s.queues.len() {
+        let q = s.queues[qi]
+        let rev: u64 = if q.revoked { 1 } else { 0 }
+        out.push_str("queue\t${esc(q.id)}\t${q.key_hash}\t${rev}\t${q.score}\t${q.served}\t${q.budget}\t${q.maint_rate}\t${q.maint_bucket}\t${q.tick_served}\t${q.window_sum}\t${q.window_len}\t${q.window_head}\t${q.in_flight}\t${q.jobs_done}\n")
+        out.push_str("window\t${qi}\t")
+        for w in 0..FLOOR_WINDOW {
+            if w > 0 {
+                out.push_str(" ")
+            }
+            out.push_str("${s.window[qi * FLOOR_WINDOW + w]}")
+        }
+        out.push_str("\n")
+    }
+    for ji in 0..s.jobs.len() {
+        let j = s.jobs[ji]
+        out.push_str("job\t${j.id}\t${esc(j.queue_id)}\t${esc(j.model)}\t${j.max_tokens}\t${j.got_tokens}\t${j.reported_tokens}\t${j.value}\t${j.state}\t${j.submit_tick}\t${esc(j.provider_id)}\t${esc(j.idem_key)}\t${esc(j.prompt)}\t${esc(j.result)}\n")
+    }
+    for li in 0..s.ledger.len() {
+        let e = s.ledger[li]
+        out.push_str("ledger\t${e.job_id}\t${esc(e.queue_id)}\t${esc(e.model)}\t${e.tokens}\t${e.value}\t${e.cost}\t${e.reported}\n")
+    }
+    for ri in 0..s.reports.len() {
+        out.push_str("report\t${esc(s.reports[ri].provider_id)}\t${s.reports[ri].reported}\n")
+    }
+    for pi in 0..s.providers.len() {
+        let p = s.providers[pi]
+        out.push_str("provider\t${esc(p.id)}\t${p.last_seen_ns}\t${esc(p.models)}\n")
+    }
+    out.push_str("end\n")
+    out.to_str() ?? ""
+}
+
+pub struct LoadedStore {
+    store: Store,
+    seq: u64,
+    ok: bool, // a snapshot was present and parsed
+    found: bool, // any prior state (snapshot or log) was present
+}
+
+pub fn parse_snapshot(text: str) -> LoadedStore {
+    let bad = LoadedStore { store: Store.new(DEFAULT_RATIO), seq: 0, ok: false, found: false }
+    let lines = split_on(text, 10)
+    if lines.len() == 0 || lines[0] != "standby-snapshot\t1" {
+        return bad
+    }
+    let ratio: f64 = DEFAULT_RATIO
+    let seq: u64 = 0
+    let tick_v: u64 = 0
+    let next_v: u64 = 0
+    for li in 0..lines.len() {
+        let f = split_on(lines[li], 9)
+        if f.len() >= 2 && f[0] == "ratio" {
+            ratio = f_f64(f, 1)
+        } else if f.len() >= 2 && f[0] == "seq" {
+            seq = f_u64(f, 1)
+        } else if f.len() >= 2 && f[0] == "tick" {
+            tick_v = f_u64(f, 1)
+        } else if f.len() >= 2 && f[0] == "next" {
+            next_v = f_u64(f, 1)
+        }
+    }
+    let s = Store.new(ratio)
+    s.tick = tick_v
+    s.next_id = next_v
+    for li in 0..lines.len() {
+        let f = split_on(lines[li], 9)
+        if f.len() == 0 {
+            continue
+        }
+        let kind = f[0]
+        if kind == "queue" {
+            s.queues.push(Queue {
+                id: f_str(f, 1),
+                key_hash: f_raw(f, 2),
+                revoked: f_u64(f, 3) == 1,
+                score: f_f64(f, 4),
+                served: f_f64(f, 5),
+                budget: f_f64(f, 6),
+                maint_rate: f_f64(f, 7),
+                maint_bucket: f_f64(f, 8),
+                tick_served: f_f64(f, 9),
+                window_sum: f_f64(f, 10),
+                window_len: f_u64(f, 11),
+                window_head: f_u64(f, 12),
+                in_flight: f_u64(f, 13),
+                jobs_done: f_u64(f, 14),
+            })
+            for _ in 0..FLOOR_WINDOW {
+                s.window.push(0.0)
+            }
+        } else if kind == "window" {
+            let qi = f_u64(f, 1)
+            let vals = split_on(f_raw(f, 2), 32)
+            for w in 0..vals.len() {
+                if w < FLOOR_WINDOW && qi * FLOOR_WINDOW + w < s.window.len() {
+                    s.window[qi * FLOOR_WINDOW + w] = std.num.parse_f64(vals[w]) ?? 0.0
+                }
+            }
+        } else if kind == "job" {
+            s.jobs.push(Job {
+                id: f_u64(f, 1),
+                queue_id: f_str(f, 2),
+                model: f_str(f, 3),
+                prompt: f_str(f, 12),
+                max_tokens: f_u64(f, 4),
+                got_tokens: f_u64(f, 5),
+                reported_tokens: f_u64(f, 6),
+                value: f_f64(f, 7),
+                state: f_u64(f, 8),
+                submit_tick: f_u64(f, 9),
+                provider_id: f_str(f, 10),
+                idem_key: f_str(f, 11),
+                result: f_str(f, 13),
+            })
+        } else if kind == "ledger" {
+            s.ledger.push(LedgerEntry {
+                job_id: f_u64(f, 1),
+                queue_id: f_str(f, 2),
+                model: f_str(f, 3),
+                tokens: f_u64(f, 4),
+                value: f_f64(f, 5),
+                cost: f_f64(f, 6),
+                reported: f_u64(f, 7),
+            })
+        } else if kind == "report" {
+            s.reports.push(ReportTotal { provider_id: f_str(f, 1), reported: f_u64(f, 2) })
+        } else if kind == "provider" {
+            s.providers.push(Provider { id: f_str(f, 1), models: f_str(f, 3), last_seen_ns: f_u64(f, 2) })
+        }
+    }
+    LoadedStore { store: s, seq: seq, ok: true, found: true }
+}
+
+// ---------- file layer ----------
+
+pub struct Persist {
+    dir: str,
+    seq: u64,
+    since_snap: u64,
+    every: u64, // snapshot cadence in events; 0 disables snapshots
+}
+
+pub fn Persist.new(dir: str, seq: u64, every: u64) -> Persist {
+    Persist { dir: dir.clone(), seq: seq, since_snap: 0, every: every }
+}
+
+fn events_path(p: Persist) -> str {
+    "${p.dir}/events.log"
+}
+
+fn snapshot_path(p: Persist) -> str {
+    "${p.dir}/snapshot.txt"
+}
+
+fn append_line(path: str, line: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Append) ?? return false
+    let ok: bool = try {
+        std.sys.Fs.write_all(fd, line)?
+        std.sys.Fs.sync(fd, .Stable) ?? ()
+        true
+    } catch {
+        _ => false,
+    }
+    std.sys.Fs.close(move fd) ?? ()
+    ok
+}
+
+// Record one durable mutation (already applied to `s` in memory).
+// A failed append degrades durability, not correctness of the live
+// store, so it warns loudly and the gateway keeps serving.
+pub fn persist_note(mut p: Persist, s: Store, body: str) needs { std.sys.Fs, std.sys.Stdio } {
+    p.seq += 1
+    let line = "${p.seq}\t${body}\n"
+    if !append_line(events_path(p), line) {
+        std.sys.Stdio.eprintln("WARN persistence: event ${p.seq} was NOT written (${body})")
+        return
+    }
+    p.since_snap += 1
+    if p.every > 0 && p.since_snap >= p.every {
+        persist_snapshot(mut p, s)
+    }
+}
+
+pub fn persist_snapshot(mut p: Persist, s: Store) needs { std.sys.Fs, std.sys.Stdio } {
+    let text = snapshot_text(s, p.seq)
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    try {
+        std.sys.Fs.write_atomic(snapshot_path(p), b.view_of())?
+        std.sys.Fs.write(events_path(p), Vec.new<u8>())?
+        p.since_snap = 0
+    } catch {
+        _ => std.sys.Stdio.eprintln("WARN persistence: snapshot at seq ${p.seq} failed; log kept"),
+    }
+}
+
+// Boot: snapshot (if any) + replay of newer events + crash recovery.
+pub fn persist_load(dir: str, fallback_ratio: f64) -> LoadedStore needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let snap_p = "${dir}/snapshot.txt"
+    let ev_p = "${dir}/events.log"
+    let base = Store.new(fallback_ratio)
+    let seq: u64 = 0
+    let ok = false
+    let found = false
+    if std.sys.Fs.exists(snap_p) ?? false {
+        let text = std.sys.Fs.read_text(snap_p) ?? ""
+        let loaded = parse_snapshot(text)
+        if loaded.ok {
+            base = loaded.store
+            seq = loaded.seq
+            ok = true
+            found = true
+        }
+    }
+    if std.sys.Fs.exists(ev_p) ?? false {
+        let text = std.sys.Fs.read_text(ev_p) ?? ""
+        if text.len() > 0 {
+            found = true
+            // A crash can tear the final append: only newline-terminated
+            // lines are replayed; a partial tail line is dropped.
+            let torn = text.byte(text.len() - 1) != 10
+            let lines = split_on(text, 10)
+            let limit = if torn { lines.len() - 1 } else { lines.len() }
+            for li in 0..limit {
+                if lines[li].len() == 0 {
+                    continue
+                }
+                let f = split_on(lines[li], 9)
+                let ev_seq = if f.len() > 0 { std.num.parse_u64(f[0]) ?? 0 } else { 0 }
+                if ev_seq > seq {
+                    let applied = store_apply_event(mut base, lines[li])
+                    if applied > seq {
+                        seq = applied
+                    }
+                }
+            }
+        }
+    }
+    store_recover(mut base)
+    LoadedStore { store: base, seq: seq, ok: ok, found: found }
+}
+
+// ---------- tests ----------
+
+fn persist_test_models() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("deepseek-flash")
+    v.push("glm-5.3")
+    v.push("kimi-pro")
+    v
+}
+
+// A store with a bit of everything: two queues (one revoked), a
+// completed job (liar provider), a queued job, ticks on the clock.
+fn sample_store() -> Store {
+    let s = Store.new(DEFAULT_RATIO)
+    let _ = store_add_queue(mut s, "alpha", hash_api_key("sk-standby-alpha"))
+    let _ = store_add_queue(mut s, "beta", hash_api_key("sk-standby-beta"))
+    let _ = store_revoke_queue(mut s, "beta")
+    let j1 = store_submit(mut s, "alpha", "deepseek-flash", "hello\tworld\nwith escapes \\ ok", 100, "k1")
+    let pulled = store_pull(mut s, "prov-1", persist_test_models())
+    assert pulled == j1
+    let _ = store_chunk(mut s, j1, "one two three")
+    assert store_complete(mut s, j1, 999999)
+    let _ = store_submit(mut s, "alpha", "glm-5.3", "still queued", 50, "")
+    store_tick(mut s)
+    store_tick(mut s)
+    store_heartbeat(mut s, "prov-1", "deepseek-flash", 12345)
+    s
+}
+
+test "persistence: f64 text formatting round-trips exactly (no served-total drift)" {
+    // Snapshot/log numbers go through Blood's f64 formatting and
+    // parse_f64; if that pair ever stops round-tripping, restored
+    // served totals would silently drift from the live ones.
+    let vals: Vec<f64> = Vec.new()
+    vals.push(0.1)
+    vals.push(store_budget(DEFAULT_RATIO))
+    vals.push(242.45)
+    vals.push(0.0000015)
+    vals.push(REGEN_PER_HOUR)
+    vals.push(model_value("kimi-pro", 200000))
+    vals.push(0.0)
+    vals.push(1.0)
+    for i in 0..vals.len() {
+        let text = "${vals[i]}"
+        let back = std.num.parse_f64(text) ?? -999.0
+        assert back == vals[i]
+    }
+}
+
+test "persistence: snapshot round-trip preserves the whole store" {
+    let s = sample_store()
+    let text = snapshot_text(s, 42)
+    let loaded = parse_snapshot(text)
+    assert loaded.ok
+    assert loaded.seq == 42
+    let r = loaded.store
+    assert r.tick == s.tick
+    assert r.next_id == s.next_id
+    assert r.queues.len() == 2
+    assert r.jobs.len() == 2
+    assert r.ledger.len() == 1
+    // queue state, bit for bit
+    let a = store_queue_index(r, "alpha")
+    assert r.queues[a].served == s.queues[store_queue_index(s, "alpha")].served
+    assert r.queues[a].score == s.queues[store_queue_index(s, "alpha")].score
+    assert r.queues[a].window_sum == s.queues[store_queue_index(s, "alpha")].window_sum
+    assert r.queues[a].jobs_done == 1
+    assert r.window[0] == s.window[0]
+    // revocation survives
+    assert store_queue_by_key(r, hash_api_key("sk-standby-beta")) == std.u64.MAX
+    assert store_queue_by_key(r, hash_api_key("sk-standby-alpha")) == a
+    // the completed job, with its escaped prompt and its result
+    let j1 = r.jobs[store_job_index(r, 1)]
+    assert j1.state == JOB_DONE
+    assert j1.prompt == "hello\tworld\nwith escapes \\ ok"
+    assert j1.result == "one two three"
+    assert j1.got_tokens == 3
+    // the ledger entry: gateway-counted tokens, claim kept as signal
+    assert r.ledger[0].tokens == 3
+    assert r.ledger[0].reported == 999999
+    assert r.ledger[0].value == s.ledger[0].value
+    assert r.reports.len() == 1
+    assert r.providers.len() == 1
+}
+
+test "persistence: event replay reproduces live state" {
+    // Drive a live store and record the event body for every mutation,
+    // exactly as main.blood does; replaying the lines into a fresh
+    // store must reproduce the live state.
+    let live = Store.new(DEFAULT_RATIO)
+    let lines = Vec.new<str>()
+    let seq: u64 = 0
+    let qa = store_add_queue(mut live, "alpha", hash_api_key("sk-standby-alpha"))
+    seq += 1
+    lines.push("${seq}\t${ev_queue_body("alpha", hash_api_key("sk-standby-alpha"), live.queues[qa].budget, live.queues[qa].maint_rate)}")
+    let _ = store_add_queue(mut live, "beta", hash_api_key("sk-standby-beta"))
+    seq += 1
+    lines.push("${seq}\t${ev_queue_body("beta", hash_api_key("sk-standby-beta"), live.queues[store_queue_index(live, "beta")].budget, live.queues[store_queue_index(live, "beta")].maint_rate)}")
+    let j1 = store_submit(mut live, "alpha", "deepseek-flash", "prompt one", 100, "k1")
+    seq += 1
+    lines.push("${seq}\t${ev_submit_body(live.jobs[store_job_index(live, j1)])}")
+    let pulled = store_pull(mut live, "prov-1", persist_test_models())
+    assert pulled == j1
+    seq += 1
+    lines.push("${seq}\t${ev_pull_body(j1, "prov-1")}")
+    let _ = store_chunk(mut live, j1, "one two three")
+    assert store_complete(mut live, j1, 999999)
+    seq += 1
+    lines.push("${seq}\t${ev_complete_body(live.jobs[store_job_index(live, j1)])}")
+    assert store_revoke_queue(mut live, "beta")
+    seq += 1
+    lines.push("${seq}\t${ev_revoke_body("beta")}")
+    store_tick(mut live)
+    seq += 1
+    lines.push("${seq}\t${ev_tick_body()}")
+
+    let replayed = Store.new(DEFAULT_RATIO)
+    for li in 0..lines.len() {
+        let applied = store_apply_event(mut replayed, lines[li])
+        assert applied == li + 1
+    }
+    assert replayed.tick == live.tick
+    assert replayed.next_id == live.next_id
+    assert store_queue_served(replayed, "alpha") == store_queue_served(live, "alpha")
+    assert replayed.ledger.len() == 1
+    assert replayed.ledger[0].tokens == 3
+    assert replayed.ledger[0].value == live.ledger[0].value
+    let rj = replayed.jobs[store_job_index(replayed, j1)]
+    assert rj.state == JOB_DONE
+    assert rj.result == "one two three"
+    assert store_queue_by_key(replayed, hash_api_key("sk-standby-beta")) == std.u64.MAX
+    assert replayed.queues[store_queue_index(replayed, "alpha")].score == live.queues[store_queue_index(live, "alpha")].score
+}
+
+test "persistence: replay + recovery of an in-flight job never double-charges" {
+    // Log ends after a pull (the crash): replay, recover, and the job
+    // must be queued again; running it to completion charges once.
+    let lines = Vec.new<str>()
+    let h = hash_api_key("sk-standby-alpha")
+    lines.push("1\t${ev_queue_body("alpha", h, store_budget(DEFAULT_RATIO), store_maint_rate())}")
+    lines.push("2\t${ev_submit_body(Job { id: 1, queue_id: "alpha", model: "deepseek-flash", prompt: "hi", max_tokens: 100, got_tokens: 0, reported_tokens: 0, value: 0.0, state: JOB_QUEUED, submit_tick: 0, provider_id: "", idem_key: "", result: "" })}")
+    lines.push("3\t${ev_pull_body(1, "prov-1")}")
+    let s = Store.new(DEFAULT_RATIO)
+    for li in 0..lines.len() {
+        let _ = store_apply_event(mut s, lines[li])
+    }
+    // mid-replay the job is RUNNING, exactly as it was at kill time
+    assert s.jobs[store_job_index(s, 1)].state == JOB_RUNNING
+    store_recover(mut s)
+    assert s.jobs[store_job_index(s, 1)].state == JOB_QUEUED
+    assert s.ledger.len() == 0
+    let pulled = store_pull(mut s, "prov-1", persist_test_models())
+    assert pulled == 1
+    let _ = store_chunk(mut s, 1, "one two three four")
+    assert store_complete(mut s, 1, 4)
+    assert s.ledger.len() == 1
+    assert s.ledger[0].tokens == 4
+}
