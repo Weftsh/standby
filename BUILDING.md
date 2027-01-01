@@ -16,7 +16,11 @@ docs/             product + technical specs
   VALIDATION-PLAN.md  demand-validation plan (deposit gate, ad test)
 db/               Postgres, the database of record
   schema.sql        canonical schema (ADDITIVE: append new sections,
-                    never rewrite history — see the file's header)
+                    never rewrite history — see the file's header).
+                    Section 1: gateway event store. Section 2: portal
+                    identity (users / oauth_identities / sessions /
+                    queue_members)
+  oauth-schema.sql  pointer only — section 2 lives in schema.sql
   setup-local.sh    reproducible local setup: install, start, role,
                     database, schema (idempotent)
 gateway/          the Standby gateway app (Blood)
@@ -24,18 +28,36 @@ gateway/          the Standby gateway app (Blood)
   config.blood      controller constants + model/price table (TRD §2.4-2.6),
                     API-key hashing (BLAKE2b-512)
   core.blood        job store, queues, two-tranche controller, floor-first
-                    scheduler, gateway-side metering, ledger + unit tests
+                    scheduler, gateway-side metering, ledger, Stripe
+                    deposit records, OAuth identity cache + unit tests
   pg.blood          libpq via FFI: one connection, PQexec/PQescapeLiteral
   persist.blood     durability on Postgres: event rows + snapshot rows,
                     replay and crash recovery (milestones 2 + 2.5)
+  stripe.blood      Stripe webhook signature verification (HMAC-SHA256,
+                    constant-time compare, 300s tolerance)
+  oauth.blood       OAuth 2.0 login core (auth code + PKCE): providers,
+                    verified-email linking, hashed sessions; Postgres
+                    write-through + boot load for the section-2 tables
   main.blood        async-reactor HTTP layer (client + provider + admin
-                    surfaces)
+                    surfaces, Stripe webhook, OAuth routes, portal
+                    static files)
   tools/
     stub_provider.py  canned provider for the smoke test (pull/stream/complete)
-    smoke.sh          end-to-end smoke: provision -> submit -> pull ->
-                      stream -> ledger -> kill -9 -> restart recovery
+    stripe_fixture.py signed Stripe webhook events for the smoke test
+    mock_oauth.py     mock OAuth provider (GitHub/Google shapes) for smoke
+    smoke.sh          end-to-end smoke, phases 1-25: core lifecycle and
+                      crash recovery, Stripe provisioning, OAuth login,
+                      portal serving
     smoke-evidence.log  captured output of the last smoke run
   check.sh          THE verify entry point (see below)
+portal/           customer portal pages (static skeletons, sample data)
+  login.html        GitHub/Google sign-in (buttons hit the real /auth/*
+                    routes when served by the gateway)
+  dashboard.html    queues, usage, members (sample data)
+  settings.html     account/queue settings (sample data)
+  portal.css/js     shared styling + placeholder-action toasts
+  INVENTORY.md      the content contract the pages were built from
+  DESIGN-REPORT.md  the unslop pass report for the portal pages
 ```
 
 ## Database (milestones 2 + 2.5)
@@ -81,6 +103,28 @@ the gateway store:
   snapshot's seq, so a crash between snapshot and prune is harmless.
   The gateway also applies this section's `CREATE TABLE IF NOT
   EXISTS` at boot, so a fresh empty database just works.
+
+Section 2 is the portal identity schema — real relational tables,
+deliberately NOT part of the event model:
+
+- `users(id bigint PK, email unique nullable, display_name,
+  created_at)` — ids are assigned by the gateway (counters seeded
+  from `MAX(id)` at boot, the same pattern as job ids).
+- `oauth_identities(user_id FK, provider, provider_subject,
+  email_at_provider)`, unique on `(provider, provider_subject)` —
+  identity is keyed by the provider's stable subject id, never email.
+- `sessions(id bigint PK, user_id FK, token_hash unique,
+  expires_at, last_seen_at, ...)` — only the BLAKE2b-512 hash of the
+  session token is stored; expiry is sliding (+30 days, touched at
+  most hourly).
+- `queue_members(queue_id, user_id FK, role owner|admin|viewer)`.
+
+The gateway loads all four tables into its runtime cache at boot
+(`oauth_pg_load`, called from `persist_load`) and writes every
+mutation through (`oauth_pg_apply`); a failed write-through logs a
+loud warning and the in-memory change stands. Timestamps cross the
+SQL boundary as `timestamptz` at microsecond precision (stored
+session timestamps can shorten by <1µs on reload, never lengthen).
 
 Boot = newest snapshot, replay newer events, then recover: jobs that
 were RUNNING at kill time return to QUEUED with their partial metering
@@ -129,19 +173,25 @@ gateway/check.sh
    and running, then `standby_test` is dropped, recreated, and given
    `db/schema.sql` (the smoke test does the same for `standby_smoke`)
 2. `blood check` — type + ownership + linear-resource checking
-3. `blood test` — the full unit suite: solvency bound (a flooding queue can
+3. `blood test` — the full unit suite (35 tests): solvency bound (a flooding queue can
    never cost more than 0.95 x net revenue), maintenance whole-job gate,
    floor fairness (max-min), liar-provider metering, idempotent reattach,
    score burn/regen, key-hash known answer + hash-only storage +
    revocation, recovery-never-double-charges, the persistence suite
    (f64 round-trip exactness, snapshot round-trip, event replay
-   reproducing live state), and the Postgres integration test
-   (append + snapshot + reload against `standby_test`)
+   reproducing live state), the Postgres integration tests (gateway:
+   append + snapshot + reload; OAuth: login state syncs to the
+   section-2 tables and reloads), the Stripe suite (RFC 4231 HMAC
+   vectors, header parsing, tamper/stale rejection, deposit
+   provisioning + replay dedupe + snapshot round-trip), and the OAuth
+   suite (RFC 7636 PKCE vector, URL encoding, provider payload
+   parsing, login/linking/expiry/logout, session-vs-key separation)
 4. `blood build` — produces `gateway/standby_gateway`
-5. `tools/smoke.sh` — boots the real server (on Postgres) and asserts, in order: auth
-   negatives (no key / bad key / admin-token misuse -> 401), provisioning
-   through the admin endpoint, the milestone-1 round trip (bounded-hold
-   429 + Retry-After, provider pull/stream with gateway-side counting,
+5. `tools/smoke.sh` — boots the real server (on Postgres) and asserts 25 phases, in order:
+   phases 1-14, the core: auth negatives (no key / bad key /
+   admin-token misuse -> 401), provisioning through the admin
+   endpoint, the milestone-1 round trip (bounded-hold 429 +
+   Retry-After, provider pull/stream with gateway-side counting,
    reattach by Idempotency-Key, async job lifecycle, SSE keepalives +
    [DONE], ledger integrity — a provider reporting 999,999 tokens is
    recorded as 7), cross-queue isolation (404) and revocation (401),
@@ -149,8 +199,21 @@ gateway/check.sh
    queue state, served totals, the ledger, API keys and the revocation
    must be identical, the in-flight job must be queued again (not lost,
    not stuck), and both surviving jobs complete with exactly one ledger
-   entry each. A final phase repeats the reboot at a tiny snapshot
-   cadence and asserts the snapshot row and event pruning in SQL.
+   entry each; phase 14 repeats the reboot at a tiny snapshot cadence
+   and asserts the snapshot row and event pruning in SQL. Phases
+   15-19, Stripe: webhook disabled without the secret (404), a signed
+   deposit event provisions a queue end-to-end (key lands in the
+   mode-600 operator outbox and works), redelivery dedupes, tampered /
+   stale / wrong-product / wrong-type events are refused, and
+   deposits + dedupe survive `kill -9`. Phases 20-24, OAuth: a full
+   GitHub login through the mock provider (302 chain, HttpOnly
+   SameSite=Lax cookie, /portal/me), state mismatch and code replay
+   are hard 403s, verified-email account linking (unverified never
+   links), queue provisioning with an OAuth owner, and a session that
+   survives `kill -9` (loaded back from the section-2 tables) until
+   logout revokes it. Phase 25, portal: the three pages and the
+   stylesheet return 200 from the booted server, the login page links
+   the real /auth/* routes, and path escapes get 404.
 
 Prerequisite: the Blood toolchain (`~/.blood/bin/blood`, v0.0.29) and
 python3 for the stub provider. Postgres is handled by step 1. No other
@@ -169,7 +232,11 @@ bounded hold for non-streaming chat completions), `STANDBY_KEEPALIVE_SECS`
 (12, SSE keepalive interval), `STANDBY_TICK_SECS` (60, wall-clock seconds
 per virtual controller hour), `STANDBY_RATIO` (0.55 blended cost ratio),
 `STANDBY_DATABASE_URL` (local default above), `STANDBY_ADMIN_TOKEN`
-(unset = admin surface disabled), `STANDBY_SNAPSHOT_EVERY` (128 events).
+(unset = admin surface disabled), `STANDBY_SNAPSHOT_EVERY` (128 events),
+`STANDBY_STRIPE_WEBHOOK_SECRET` (unset = webhook route disabled),
+`STANDBY_STRIPE_DEPOSIT_PRODUCT` (the live deposit product id),
+`STANDBY_DATA_DIR` (`./data`, operator outbox), the OAuth variables in
+the OAuth section below, and `STANDBY_PORTAL_DIR` (`../portal`).
 
 ## Provisioning queues and API keys
 
@@ -196,3 +263,90 @@ curl -X POST localhost:8795/admin/queues/acme/revoke \
 ```
 
 Revocation is durable (it is an event) and survives restarts.
+
+Provisioning may also name a portal owner: pass
+`"owner_user_id": <id>` with an existing OAuth user's id and that
+user becomes the queue's first `owner` in `queue_members` (an unknown
+id is a 400). The response then echoes `owner_user_id`.
+
+## Stripe deposit provisioning (milestone 3)
+
+`POST /webhooks/stripe` turns a paid founding deposit into a queue.
+The route exists only when `STANDBY_STRIPE_WEBHOOK_SECRET` is set
+(unset = 404, so the surface is dark until configured).
+
+- Signature: Stripe's `t`/`v1` header, HMAC-SHA256 over
+  `"<timestamp>.<raw body>"`, constant-time comparison, 300-second
+  tolerance. Verification runs over the exact request bytes before
+  any JSON parsing. Tampered bodies, wrong secrets and stale
+  timestamps get 400; a missing header gets 400; an unparseable body
+  gets 400 (never a 500 a retry storm could wedge on).
+- On `checkout.session.completed` whose line items contain the
+  deposit product (`STANDBY_STRIPE_DEPOSIT_PRODUCT`, default the live
+  founding-deposit product), exactly one queue is provisioned. The
+  queue id is derived deterministically from the Stripe event id, and
+  the queue + deposit record + seen-marker are written as ONE durable
+  deposit event in the Postgres event store — so Stripe's at-least-
+  once redelivery dedupes even across a `kill -9` restart (smoke
+  phases 16-19). Other event types are acknowledged (200) and
+  ignored; other products are ignored.
+- Delivery of the new API key: appended as one JSON line to
+  `<STANDBY_DATA_DIR>/outbox.jsonl`, a file the gateway forces to
+  mode 0600 (it refuses to boot if it cannot). This is a DEV delivery
+  mechanism until email exists; the key is shown nowhere else.
+- `tools/stripe_fixture.py` mints correctly-signed test events
+  (deposit / other product / other type) for the smoke test.
+
+Still stubbed on this path: registering the webhook endpoint with
+Stripe against a public URL, and email delivery replacing the
+outbox.
+
+## OAuth portal login (milestone 3)
+
+Spec: `docs/OAUTH-DESIGN.md`. Humans sign in to the portal with
+OAuth; machines use API keys. The two credentials never cross: a
+session cookie gets 401 on `/v1/*`, an API key gets 401 on
+`/portal/*` (both asserted in smoke phase 20).
+
+- Providers: GitHub and Google at launch (the provider table in
+  `oauth.blood` is data — Apple/Microsoft slot in the same way).
+  Authorization code flow + PKCE (S256), `state` bound to an HttpOnly
+  cookie, 10-minute flow expiry, codes are single-use (replay = 403).
+- Identity is keyed by `(provider, provider_subject)`. A second
+  provider links to the same user ONLY when both sides present the
+  same verified email; an unverified email is never stored and never
+  links.
+- Sessions: opaque 256-bit tokens, stored only as BLAKE2b-512 hashes
+  in the `sessions` table, 30-day sliding expiry (touch writes are
+  throttled to hourly), logout revokes immediately. Cookie:
+  `standby_session`, HttpOnly, SameSite=Lax, Path=/ (+ Secure when
+  `STANDBY_PUBLIC_URL` is https).
+- Routes: `GET /auth/{provider}/start`, `GET /auth/{provider}/callback`,
+  `POST /auth/logout`, `GET /portal/me` (user + identities + queue
+  memberships as JSON).
+- Configuration (per provider X in {GITHUB, GOOGLE}):
+  `STANDBY_OAUTH_X_CLIENT_ID` / `STANDBY_OAUTH_X_CLIENT_SECRET`
+  enable the provider (unset = its start route 404s);
+  `STANDBY_OAUTH_X_AUTHORIZE_URL` / `_TOKEN_URL` / `_USERINFO_URL`
+  override endpoints (the smoke test points them at
+  `tools/mock_oauth.py`); `STANDBY_PUBLIC_URL` is the base for
+  redirect URIs (default `http://127.0.0.1:<port>`).
+
+Still stubbed: the live GitHub/Google OAuth app registrations, and
+TLS for the provider token/userinfo calls — the reactor's provider
+HTTP is plain `http://` (see the HTTPS-SWAP note in `oauth.blood`);
+production terminates/exchanges over TLS via the `tls.awslc` stack
+or a local TLS proxy before real providers are configured.
+
+## Portal pages
+
+The gateway serves `portal/` same-origin (allowlist of the five
+assets; anything else under `/portal/` falls through to the auth
+routes and 404s): `GET /portal/login.html`, `/portal/dashboard.html`,
+`/portal/settings.html`, `/portal/portal.css`, `/portal/portal.js`,
+read from `STANDBY_PORTAL_DIR` (default `../portal` relative to the
+gateway working directory). The pages are sample-data skeletons —
+their footers say so — and only the login flow is real: the sign-in
+buttons link `/auth/github/start` and `/auth/google/start` on the
+same origin. Wiring the dashboard/settings pages to live data is
+later work.
