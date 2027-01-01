@@ -58,7 +58,7 @@ data: [DONE]
 {"tick": 0, "queues": 2, "jobs": 3, "ledger_entries": 3, "providers": 1, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 9.527737677871727e-8}
 == 10. leave one job queued and one in-flight, then kill -9 ==
 {"id": 4, "object": "job", "status": "running", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "value_cents": 0, "result": null}
-server killed (pid was 12499)
+server killed (pid was 13338)
 == 11. restart: state, ledger, keys and revocation all survive ==
 standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
 state restored from /home/hatch/workspace/standby-wt-stripe/gateway/tools/.smoke-data: 2 queue(s), 5 job(s), 3 ledger entries, next event seq 15
