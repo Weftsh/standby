@@ -8,6 +8,7 @@ psql:schema.sql:84: NOTICE:  relation "sessions_user_idx" already exists, skippi
 psql:schema.sql:91: NOTICE:  relation "queue_members" already exists, skipping
 psql:schema.sql:92: NOTICE:  relation "queue_members_user_idx" already exists, skipping
 setup-local: Postgres ready — postgresql://standby:standby@127.0.0.1:5432/standby
+NOTICE:  database "standby_inference" does not exist, skipping
 ok: load
 ok: built standby_gateway.main -> standby_gateway
 setup ok
