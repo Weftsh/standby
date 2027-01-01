@@ -7,8 +7,13 @@ complete with a wildly inflated reported_tokens value — the ledger must
 record only the gateway-counted tokens.
 
 Usage: stub_provider.py [base_url] [jobs_to_complete]
+
+When STANDBY_PROVIDER_SECRET is set in the environment, every call
+carries the X-Provider-Secret header (Fix E) — the same env var the
+inference agent will read; the gateway enforces it on /internal/*.
 """
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -18,6 +23,7 @@ WANT = int(sys.argv[2]) if len(sys.argv) > 2 else 1
 PROVIDER = "stub-provider-1"
 CHUNKS = ["The queue ", "wait is over: ", "generation complete."]
 REPORTED_LIE = 999999  # the fraud-signal canary: must NOT reach the ledger
+SECRET = os.environ.get("STANDBY_PROVIDER_SECRET", "")
 
 
 def call(method, path, payload=None):
@@ -25,6 +31,8 @@ def call(method, path, payload=None):
     req = urllib.request.Request(BASE + path, data=data, method=method)
     if data:
         req.add_header("Content-Type", "application/json")
+    if SECRET:
+        req.add_header("X-Provider-Secret", SECRET)
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             raw = resp.read().decode()

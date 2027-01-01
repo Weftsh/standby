@@ -6,6 +6,41 @@ namespace standby_gateway
 
 // --- solvency controller (TRD §2.5, as amended Dec 31, 2026) ---
 pub const NET_PER_QUEUE: f64 = 242.45 // net revenue per queue after Stripe, $250 price
+
+// --- price tiers (TRD §2.5 worked example; PRD-conformance gap 4.6) ---
+// A queue's economics derive from ITS tier's net revenue, never from a
+// single global constant: the founding cohort pays $200/mo (net
+// $193.90 after Stripe), the standard tier $250/mo (net $242.45).
+// Sizing a founding queue from the standard numbers would give it
+// B ~= $353 against $193.90 of revenue — a worst case of ~1.19x net,
+// breaking the 0.95x solvency proof for exactly the queues the
+// deposit path provisions. Every queue therefore carries its tier,
+// and budget / maintenance / worst-case math reads the tier's net.
+pub const TIER_STANDARD: u64 = 0
+pub const TIER_FOUNDING: u64 = 1
+pub const NET_STANDARD: f64 = 242.45 // $250 price, after Stripe
+pub const NET_FOUNDING: f64 = 193.90 // $200 founding price, after Stripe
+
+pub fn tier_net(tier: u64) -> f64 {
+    if tier == TIER_FOUNDING {
+        return NET_FOUNDING
+    }
+    NET_STANDARD
+}
+
+pub fn tier_named(name: str) -> u64 {
+    if name == "founding" {
+        return TIER_FOUNDING
+    }
+    TIER_STANDARD
+}
+
+pub fn tier_name(tier: u64) -> str {
+    if tier == TIER_FOUNDING {
+        return "founding"
+    }
+    "standard"
+}
 pub const SAFETY_FACTOR: f64 = 0.80 // B = SAFETY_FACTOR * NET / blended cost ratio
 pub const DEFAULT_RATIO: f64 = 0.55 // blended supply cost ratio (Phase 0, Flex-class)
 pub const MAINT_FRACTION: f64 = 0.15 // maintenance tranche <= 15% of net revenue
@@ -34,6 +69,14 @@ pub const CONCURRENCY_CAP: u64 = 4 // per-queue in-flight jobs
 pub const DEFAULT_LEASE_SECS: u64 = 30
 pub const DEFAULT_LEASE_NS: u64 = 30000000000 // DEFAULT_LEASE_SECS in ns
 
+// --- result retention (TRD §6) ---
+// A completed job's response text is held in memory only, for
+// reattach, and dropped after this TTL (default 24h per TRD §6,
+// configurable to 0 = drop as soon as it has been delivered). Content
+// is never persisted at all (see core.blood Job).
+pub const DEFAULT_RESULT_TTL_SECS: u64 = 86400
+pub const DEFAULT_RESULT_TTL_NS: u64 = 86400000000000 // DEFAULT_RESULT_TTL_SECS in ns
+
 // --- model table (TRD §2.6): blended list price, $ per 1M tokens ---
 // Seeded with the spike models (queuecore). Versioned config in production.
 pub fn model_price(name: str) -> f64 {
@@ -58,6 +101,13 @@ pub fn model_value(name: str, tokens: u64) -> f64 {
     tokens.to_f64() * model_price(name) / 1000000.0
 }
 
+// Weighted value of a fractional token count (TRD §4.4 metering mixes
+// whole tokens with the 0.1x cached-input class, so the weighted total
+// is not an integer).
+pub fn model_value_f(name: str, tokens: f64) -> f64 {
+    tokens * model_price(name) / 1000000.0
+}
+
 // ---------- API key hashing (milestone 2) ----------
 
 // Hex-encode raw bytes (lowercase).
@@ -77,4 +127,13 @@ pub fn hex_encode(data: [u8]) -> str {
 // response, shown once, and in the client's own hands.
 pub fn hash_api_key(key: str) -> str {
     hex_encode(std.crypto.blake2b_512(key))
+}
+
+// Content hash for job records (TRD §2.2: the job record carries a
+// messages HASH; §6 ZDR: metadata — counts, timings, model, hashes —
+// is what persists, never content). Same primitive as the key hash:
+// hex BLAKE2b-512 of the serialized prompt. Enough for dedupe/audit
+// correlation; reveals nothing about the content.
+pub fn content_hash(text: str) -> str {
+    hex_encode(std.crypto.blake2b_512(text))
 }

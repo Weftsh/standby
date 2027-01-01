@@ -11,14 +11,31 @@ namespace standby_gateway
 // or below that seq are deleted, in one transaction; events carry
 // sequence numbers, and replay skips anything at or below the
 // snapshot's seq, so a crash between the snapshot and the prune is
-// harmless. Boot = load newest snapshot (if any), replay newer events,
-// then store_recover(): jobs that were RUNNING at kill time return to
-// QUEUED with partial metering discarded — never lost, never
-// double-charged (the ledger entry is written only by the completion
-// event, which a killed job never emitted).
+// harmless.
+//
+// ZERO DATA RETENTION (TRD §6; PRD-conformance gap 13.1): events and
+// snapshots carry METADATA ONLY — token counts, model, queue,
+// timestamps, and a BLAKE2b hash of the content for dedupe/audit.
+// Prompt and response TEXT is never written here (an earlier format
+// persisted both, indefinitely — the product promises "we meter
+// counts, never content", and now the record matches the promise).
+// Content lives only in the serving process's memory: the prompt
+// until completion, the result until completion + the result TTL.
+//
+// Boot = load newest snapshot (if any), replay newer events, then
+// store_recover(). Because content is not in the log, recovery
+// CANNOT re-serve an unfinished job: store_recover FAILS every job
+// that was QUEUED or RUNNING at kill time (its prompt is gone by
+// design) and the client resubmits. Completed jobs survive as
+// metadata — counts, weighted value, ledger — and nothing can be
+// double-charged: a ledger entry is written only by a completion
+// event, which an unfinished job never emitted. This narrows TRD
+// §2.7's job-lifetime guarantee to connection loss and provider
+// loss; process loss is terminal for in-flight content.
 //
 // Chunks are NOT events: a completion event carries the final
-// gateway-counted totals and the accumulated result text.
+// gateway-counted totals (completion tokens, prompt tokens,
+// effective cached tokens) and nothing else about the job's text.
 //
 // Event bodies keep the tab-separated, backslash-escaped line format;
 // the seq that used to prefix the line is now the row's primary key.
@@ -105,8 +122,11 @@ pub fn f_raw(f: Vec<str>, i: u64) -> str {
 
 // ---------- event bodies (persist_note prepends the seq) ----------
 
-pub fn ev_queue_body(id: str, key_hash: str, budget: f64, maint_rate: f64) -> str {
-    "queue\t${esc(id)}\t${key_hash}\t${budget}\t${maint_rate}"
+pub fn ev_queue_body(id: str, key_hash: str, budget: f64, maint_rate: f64, tier: u64, net: f64) -> str {
+    // tier + net ride as trailing fields: events written before tiers
+    // existed parse tier as 0 (standard) and net as 0, and the apply
+    // path substitutes the tier's net for a missing one.
+    "queue\t${esc(id)}\t${key_hash}\t${budget}\t${maint_rate}\t${tier}\t${net}"
 }
 
 pub fn ev_revoke_body(queue_id: str) -> str {
@@ -114,7 +134,9 @@ pub fn ev_revoke_body(queue_id: str) -> str {
 }
 
 pub fn ev_submit_body(j: Job) -> str {
-    "submit\t${esc(j.queue_id)}\t${esc(j.model)}\t${j.max_tokens}\t${esc(j.idem_key)}\t${esc(j.prompt)}"
+    // ZDR: hash + counts only. The prompt text stays in the serving
+    // process's memory and is never part of the durable record.
+    "submit\t${esc(j.queue_id)}\t${esc(j.model)}\t${j.max_tokens}\t${esc(j.idem_key)}\t${j.prompt_hash}\t${j.prompt_tokens}"
 }
 
 pub fn ev_pull_body(job_id: u64, provider_id: str) -> str {
@@ -122,10 +144,12 @@ pub fn ev_pull_body(job_id: u64, provider_id: str) -> str {
 }
 
 pub fn ev_complete_body(j: Job) -> str {
-    // cached_tokens rides as a trailing field: events written before
-    // it existed parse it as 0 (f_u64 default), so old logs replay
-    // identically.
-    "complete\t${j.id}\t${j.got_tokens}\t${j.reported_tokens}\t${esc(j.result)}\t${j.cached_tokens}"
+    // Counts only (ZDR): completion tokens, the provider's reported
+    // total (fraud signal), the EFFECTIVE cached count (post-cap),
+    // and the prompt token count the value was computed from. An
+    // earlier format carried the full result text here — that is
+    // exactly what gap 13.1 removed.
+    "complete\t${j.id}\t${j.got_tokens}\t${j.reported_tokens}\t${j.cached_tokens}\t${j.prompt_tokens}"
 }
 
 pub fn ev_tick_body() -> str {
@@ -135,8 +159,20 @@ pub fn ev_tick_body() -> str {
 // One deposit event carries the whole provisioning: queue parameters
 // (like ev_queue_body), the key hash, and the deposit record itself,
 // so replay reproduces queue + record + seen marker atomically.
+// Deposits always provision FOUNDING-tier queues (the deposit
+// product is the founding deposit), with founding budget/maintenance
+// computed by the caller. The payment intent rides as a trailing
+// field so a later charge.refunded can find this deposit.
 pub fn ev_deposit_body(d: Deposit, key_hash: str, budget: f64, maint_rate: f64) -> str {
-    "deposit\t${esc(d.event_id)}\t${esc(d.session_id)}\t${esc(d.queue_id)}\t${key_hash}\t${esc(d.email)}\t${d.amount_cents}\t${esc(d.currency)}\t${esc(d.ref_tag)}\t${budget}\t${maint_rate}\t${esc(d.answers)}"
+    "deposit\t${esc(d.event_id)}\t${esc(d.session_id)}\t${esc(d.queue_id)}\t${key_hash}\t${esc(d.email)}\t${d.amount_cents}\t${esc(d.currency)}\t${esc(d.ref_tag)}\t${budget}\t${maint_rate}\t${esc(d.answers)}\t${esc(d.payment_intent)}"
+}
+
+// A refund event: the Stripe event id (which joins the seen set on
+// apply, making redelivery a no-op) + the payment intent that
+// identifies the deposit. Applying it marks the deposit refunded and
+// revokes the provisioned queue's key.
+pub fn ev_refund_body(event_id: str, payment_intent: str) -> str {
+    "refund\t${esc(event_id)}\t${esc(payment_intent)}"
 }
 
 // Apply one log line ("<seq>\t<kind>\t...") to the store. Returns the
@@ -150,15 +186,19 @@ pub fn store_apply_event(mut s: Store, line: str) -> u64 {
     let seq = std.num.parse_u64(f[0]) ?? 0
     let kind = f[1]
     if kind == "queue" {
-        let _ = store_add_queue_full(mut s, f_str(f, 2), f_raw(f, 3), f_f64(f, 4), f_f64(f, 5))
+        let tier = f_u64(f, 6)
+        let net0 = f_f64(f, 7)
+        let net = if net0 > 0.0 { net0 } else { tier_net(tier) }
+        let _ = store_add_queue_full(mut s, f_str(f, 2), f_raw(f, 3), f_f64(f, 4), f_f64(f, 5), tier, net)
     } else if kind == "revoke" {
         let _ = store_revoke_queue(mut s, f_str(f, 2))
     } else if kind == "submit" {
-        let _ = store_submit(mut s, f_str(f, 2), f_str(f, 3), f_str(f, 6), f_u64(f, 4), f_str(f, 5))
+        // hash + counts only: the restored job has no prompt (ZDR)
+        let _ = store_submit_hashed(mut s, f_str(f, 2), f_str(f, 3), "", f_u64(f, 4), f_str(f, 5), f_raw(f, 6), f_u64(f, 7))
     } else if kind == "pull" {
         let _ = store_replay_pull(mut s, f_u64(f, 2), f_str(f, 3))
     } else if kind == "complete" {
-        let _ = store_replay_complete(mut s, f_u64(f, 2), f_u64(f, 3), f_str(f, 5), f_u64(f, 4), f_u64(f, 6))
+        let _ = store_replay_complete(mut s, f_u64(f, 2), f_u64(f, 3), f_u64(f, 4), f_u64(f, 5), f_u64(f, 6))
     } else if kind == "tick" {
         store_tick(mut s)
     } else if kind == "deposit" {
@@ -171,8 +211,13 @@ pub fn store_apply_event(mut s: Store, line: str) -> u64 {
             currency: f_str(f, 8),
             ref_tag: f_str(f, 9),
             answers: f_str(f, 12),
+            payment_intent: f_str(f, 13),
+            refunded: false,
         }
-        let _ = store_record_deposit(mut s, d, f_raw(f, 5), f_f64(f, 10), f_f64(f, 11))
+        // deposits are founding-tier by definition (see ev_deposit_body)
+        let _ = store_record_deposit(mut s, d, f_raw(f, 5), f_f64(f, 10), f_f64(f, 11), TIER_FOUNDING)
+    } else if kind == "refund" {
+        let _ = store_record_refund(mut s, f_str(f, 2), f_str(f, 3))
     } else {
         return 0
     }
@@ -183,7 +228,12 @@ pub fn store_apply_event(mut s: Store, line: str) -> u64 {
 
 pub fn snapshot_text(s: Store, seq: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(4096)
-    out.push_str("standby-snapshot\t1\n")
+    // Format v2: job lines carry counts + hashes only (ZDR). A v1
+    // snapshot (which embedded prompt/result text) no longer parses —
+    // deliberately: restoring one would resurrect the content the
+    // retention fix removed. Dev databases holding v1 snapshots must
+    // be reset (check.sh always uses fresh ones).
+    out.push_str("standby-snapshot\t2\n")
     out.push_str("seq\t${seq}\n")
     out.push_str("ratio\t${s.ratio}\n")
     out.push_str("tick\t${s.tick}\n")
@@ -191,7 +241,7 @@ pub fn snapshot_text(s: Store, seq: u64) -> str {
     for qi in 0..s.queues.len() {
         let q = s.queues[qi]
         let rev: u64 = if q.revoked { 1 } else { 0 }
-        out.push_str("queue\t${esc(q.id)}\t${q.key_hash}\t${rev}\t${q.score}\t${q.served}\t${q.budget}\t${q.maint_rate}\t${q.maint_bucket}\t${q.tick_served}\t${q.window_sum}\t${q.window_len}\t${q.window_head}\t${q.in_flight}\t${q.jobs_done}\n")
+        out.push_str("queue\t${esc(q.id)}\t${q.key_hash}\t${rev}\t${q.score}\t${q.served}\t${q.budget}\t${q.maint_rate}\t${q.maint_bucket}\t${q.tick_served}\t${q.window_sum}\t${q.window_len}\t${q.window_head}\t${q.in_flight}\t${q.jobs_done}\t${q.tier}\t${q.net}\n")
         out.push_str("window\t${qi}\t")
         for w in 0..FLOOR_WINDOW {
             if w > 0 {
@@ -203,11 +253,11 @@ pub fn snapshot_text(s: Store, seq: u64) -> str {
     }
     for ji in 0..s.jobs.len() {
         let j = s.jobs[ji]
-        out.push_str("job\t${j.id}\t${esc(j.queue_id)}\t${esc(j.model)}\t${j.max_tokens}\t${j.got_tokens}\t${j.reported_tokens}\t${j.value}\t${j.state}\t${j.submit_tick}\t${esc(j.provider_id)}\t${esc(j.idem_key)}\t${esc(j.prompt)}\t${esc(j.result)}\n")
+        out.push_str("job\t${j.id}\t${esc(j.queue_id)}\t${esc(j.model)}\t${j.max_tokens}\t${j.got_tokens}\t${j.reported_tokens}\t${j.value}\t${j.state}\t${j.submit_tick}\t${esc(j.provider_id)}\t${esc(j.idem_key)}\t${j.prompt_hash}\t${j.prompt_tokens}\t${j.cached_tokens}\n")
     }
     for li in 0..s.ledger.len() {
         let e = s.ledger[li]
-        out.push_str("ledger\t${e.job_id}\t${esc(e.queue_id)}\t${esc(e.model)}\t${e.tokens}\t${e.value}\t${e.cost}\t${e.reported}\t${e.cached_tokens}\n")
+        out.push_str("ledger\t${e.job_id}\t${esc(e.queue_id)}\t${esc(e.model)}\t${e.tokens}\t${e.value}\t${e.cost}\t${e.reported}\t${e.cached_tokens}\t${e.prompt_tokens}\n")
     }
     for ri in 0..s.reports.len() {
         out.push_str("report\t${esc(s.reports[ri].provider_id)}\t${s.reports[ri].reported}\n")
@@ -218,7 +268,8 @@ pub fn snapshot_text(s: Store, seq: u64) -> str {
     }
     for di in 0..s.deposits.len() {
         let d = s.deposits[di]
-        out.push_str("deposit\t${esc(d.event_id)}\t${esc(d.session_id)}\t${esc(d.queue_id)}\t${esc(d.email)}\t${d.amount_cents}\t${esc(d.currency)}\t${esc(d.ref_tag)}\t${esc(d.answers)}\n")
+        let ref: u64 = if d.refunded { 1 } else { 0 }
+        out.push_str("deposit\t${esc(d.event_id)}\t${esc(d.session_id)}\t${esc(d.queue_id)}\t${esc(d.email)}\t${d.amount_cents}\t${esc(d.currency)}\t${esc(d.ref_tag)}\t${esc(d.answers)}\t${esc(d.payment_intent)}\t${ref}\n")
     }
     for ei in 0..s.stripe_events.len() {
         out.push_str("stripevt\t${esc(s.stripe_events[ei])}\n")
@@ -239,7 +290,7 @@ pub struct LoadedStore {
 pub fn parse_snapshot(text: str) -> LoadedStore {
     let bad = LoadedStore { store: Store.new(DEFAULT_RATIO), seq: 0, ok: false, found: false, pg: Pg.disconnected(), db_ok: false }
     let lines = split_on(text, 10)
-    if lines.len() == 0 || lines[0] != "standby-snapshot\t1" {
+    if lines.len() == 0 || lines[0] != "standby-snapshot\t2" {
         return bad
     }
     let ratio: f64 = DEFAULT_RATIO
@@ -268,10 +319,14 @@ pub fn parse_snapshot(text: str) -> LoadedStore {
         }
         let kind = f[0]
         if kind == "queue" {
+            let qtier = f_u64(f, 15)
+            let qnet0 = f_f64(f, 16)
             s.queues.push(Queue {
                 id: f_str(f, 1),
                 key_hash: f_raw(f, 2),
                 revoked: f_u64(f, 3) == 1,
+                tier: qtier,
+                net: if qnet0 > 0.0 { qnet0 } else { tier_net(qtier) },
                 score: f_f64(f, 4),
                 served: f_f64(f, 5),
                 budget: f_f64(f, 6),
@@ -296,21 +351,26 @@ pub fn parse_snapshot(text: str) -> LoadedStore {
                 }
             }
         } else if kind == "job" {
+            let jstate = f_u64(f, 8)
             s.jobs.push(Job {
                 id: f_u64(f, 1),
                 queue_id: f_str(f, 2),
                 model: f_str(f, 3),
-                prompt: f_str(f, 12),
+                prompt: "", // content is never in a snapshot (ZDR)
+                prompt_hash: f_raw(f, 12),
+                prompt_tokens: f_u64(f, 13),
                 max_tokens: f_u64(f, 4),
                 got_tokens: f_u64(f, 5),
                 reported_tokens: f_u64(f, 6),
                 value: f_f64(f, 7),
-                state: f_u64(f, 8),
+                state: jstate,
                 submit_tick: f_u64(f, 9),
                 provider_id: f_str(f, 10),
                 idem_key: f_str(f, 11),
-                result: f_str(f, 13),
-                cached_tokens: 0, // the job row carries no advisory claim; the ledger line does
+                result: "", // content is never in a snapshot (ZDR)
+                result_dropped: jstate == JOB_DONE, // a restored DONE job has metadata only
+                done_ns: 0,
+                cached_tokens: f_u64(f, 14),
                 lease_until_ns: 0, // leases are runtime-only, never persisted
             })
         } else if kind == "ledger" {
@@ -322,7 +382,8 @@ pub fn parse_snapshot(text: str) -> LoadedStore {
                 value: f_f64(f, 5),
                 cost: f_f64(f, 6),
                 reported: f_u64(f, 7),
-                cached_tokens: f_u64(f, 8), // trailing field; older snapshots read 0
+                cached_tokens: f_u64(f, 8),
+                prompt_tokens: f_u64(f, 9), // trailing field; older snapshots read 0
             })
         } else if kind == "report" {
             s.reports.push(ReportTotal { provider_id: f_str(f, 1), reported: f_u64(f, 2) })
@@ -340,6 +401,8 @@ pub fn parse_snapshot(text: str) -> LoadedStore {
                 currency: f_str(f, 6),
                 ref_tag: f_str(f, 7),
                 answers: f_str(f, 8),
+                payment_intent: f_str(f, 9),
+                refunded: f_u64(f, 10) == 1,
             })
             s.stripe_events.push(f_str(f, 1))
         } else if kind == "stripevt" {
@@ -486,7 +549,7 @@ fn sample_store() -> Store {
     let pulled = store_pull(mut s, "prov-1", persist_test_models(), 0)
     assert pulled == j1
     let _ = store_chunk(mut s, j1, "one two three", 0)
-    assert store_complete(mut s, j1, 999999, 0)
+    assert store_complete(mut s, j1, 999999, 0, 0)
     let _ = store_submit(mut s, "alpha", "glm-5.3", "still queued", 50, "")
     store_tick(mut s)
     store_tick(mut s)
@@ -536,14 +599,22 @@ test "persistence: snapshot round-trip preserves the whole store" {
     // revocation survives
     assert store_queue_by_key(r, hash_api_key("sk-standby-beta")) == std.u64.MAX
     assert store_queue_by_key(r, hash_api_key("sk-standby-alpha")) == a
-    // the completed job, with its escaped prompt and its result
+    // the completed job: metadata only (ZDR). The snapshot carries
+    // the content HASH and the counts — never the prompt or result
+    // text — so the restored job has neither, and says so.
     let j1 = r.jobs[store_job_index(r, 1)]
     assert j1.state == JOB_DONE
-    assert j1.prompt == "hello\tworld\nwith escapes \\ ok"
-    assert j1.result == "one two three"
+    assert j1.prompt == ""
+    assert j1.result == ""
+    assert j1.result_dropped
+    assert j1.prompt_hash == content_hash("hello\tworld\nwith escapes \\ ok")
+    assert j1.prompt_tokens == 6
     assert j1.got_tokens == 3
+    assert !text.contains("hello") // the canary word of the prompt is nowhere in the snapshot
+    assert !text.contains("one two three") // nor is the response text
     // the ledger entry: gateway-counted tokens, claim kept as signal
     assert r.ledger[0].tokens == 3
+    assert r.ledger[0].prompt_tokens == 6
     assert r.ledger[0].reported == 999999
     assert r.ledger[0].value == s.ledger[0].value
     assert r.reports.len() == 1
@@ -559,10 +630,10 @@ test "persistence: event replay reproduces live state" {
     let seq: u64 = 0
     let qa = store_add_queue(mut live, "alpha", hash_api_key("sk-standby-alpha"))
     seq += 1
-    lines.push("${seq}\t${ev_queue_body("alpha", hash_api_key("sk-standby-alpha"), live.queues[qa].budget, live.queues[qa].maint_rate)}")
-    let _ = store_add_queue(mut live, "beta", hash_api_key("sk-standby-beta"))
+    lines.push("${seq}\t${ev_queue_body("alpha", hash_api_key("sk-standby-alpha"), live.queues[qa].budget, live.queues[qa].maint_rate, live.queues[qa].tier, live.queues[qa].net)}")
+    let qb = store_add_queue(mut live, "beta", hash_api_key("sk-standby-beta"))
     seq += 1
-    lines.push("${seq}\t${ev_queue_body("beta", hash_api_key("sk-standby-beta"), live.queues[store_queue_index(live, "beta")].budget, live.queues[store_queue_index(live, "beta")].maint_rate)}")
+    lines.push("${seq}\t${ev_queue_body("beta", hash_api_key("sk-standby-beta"), live.queues[qb].budget, live.queues[qb].maint_rate, live.queues[qb].tier, live.queues[qb].net)}")
     let j1 = store_submit(mut live, "alpha", "deepseek-flash", "prompt one", 100, "k1")
     seq += 1
     lines.push("${seq}\t${ev_submit_body(live.jobs[store_job_index(live, j1)])}")
@@ -571,7 +642,7 @@ test "persistence: event replay reproduces live state" {
     seq += 1
     lines.push("${seq}\t${ev_pull_body(j1, "prov-1")}")
     let _ = store_chunk(mut live, j1, "one two three", 0)
-    assert store_complete(mut live, j1, 999999, 0)
+    assert store_complete(mut live, j1, 999999, 0, 0)
     seq += 1
     lines.push("${seq}\t${ev_complete_body(live.jobs[store_job_index(live, j1)])}")
     assert store_revoke_queue(mut live, "beta")
@@ -591,35 +662,54 @@ test "persistence: event replay reproduces live state" {
     assert store_queue_served(replayed, "alpha") == store_queue_served(live, "alpha")
     assert replayed.ledger.len() == 1
     assert replayed.ledger[0].tokens == 3
+    assert replayed.ledger[0].prompt_tokens == 2
     assert replayed.ledger[0].value == live.ledger[0].value
     let rj = replayed.jobs[store_job_index(replayed, j1)]
     assert rj.state == JOB_DONE
-    assert rj.result == "one two three"
+    // ZDR: replay reproduces the job's metadata (hash, counts, value)
+    // exactly; the content itself is gone by design, and the restored
+    // job says so instead of pretending to hold it.
+    assert rj.result == ""
+    assert rj.result_dropped
+    assert rj.prompt == ""
+    assert rj.prompt_hash == live.jobs[store_job_index(live, j1)].prompt_hash
+    assert rj.value == live.jobs[store_job_index(live, j1)].value
     assert store_queue_by_key(replayed, hash_api_key("sk-standby-beta")) == std.u64.MAX
     assert replayed.queues[store_queue_index(replayed, "alpha")].score == live.queues[store_queue_index(live, "alpha")].score
 }
 
-test "persistence: replay + recovery of an in-flight job never double-charges" {
-    // Log ends after a pull (the crash): replay, recover, and the job
-    // must be queued again; running it to completion charges once.
+test "persistence: replay + recovery of an in-flight job fails it and never charges" {
+    // Log ends after a pull (the crash). The submit event carried a
+    // hash + counts only (ZDR), so the replayed job has no prompt;
+    // recovery FAILS it — re-serving is impossible and pretending
+    // otherwise would strand the client. Nothing is charged, and the
+    // idempotency key is free for the client's fresh retry.
     let lines = Vec.new<str>()
     let h = hash_api_key("sk-standby-alpha")
-    lines.push("1\t${ev_queue_body("alpha", h, store_budget(DEFAULT_RATIO), store_maint_rate())}")
-    lines.push("2\t${ev_submit_body(Job { id: 1, queue_id: "alpha", model: "deepseek-flash", prompt: "hi", max_tokens: 100, got_tokens: 0, reported_tokens: 0, cached_tokens: 0, value: 0.0, state: JOB_QUEUED, submit_tick: 0, provider_id: "", idem_key: "", result: "", lease_until_ns: 0 })}")
+    lines.push("1\t${ev_queue_body("alpha", h, store_budget(DEFAULT_RATIO), store_maint_rate(), TIER_STANDARD, NET_STANDARD)}")
+    lines.push("2\t${ev_submit_body(Job { id: 1, queue_id: "alpha", model: "deepseek-flash", prompt: "hi", prompt_hash: content_hash("hi"), prompt_tokens: 1, max_tokens: 100, got_tokens: 0, reported_tokens: 0, cached_tokens: 0, value: 0.0, state: JOB_QUEUED, submit_tick: 0, provider_id: "", idem_key: "k1", result: "", result_dropped: false, done_ns: 0, lease_until_ns: 0 })}")
     lines.push("3\t${ev_pull_body(1, "prov-1")}")
     let s = Store.new(DEFAULT_RATIO)
     for li in 0..lines.len() {
         let _ = store_apply_event(mut s, lines[li])
     }
-    // mid-replay the job is RUNNING, exactly as it was at kill time
+    // mid-replay the job is RUNNING, exactly as it was at kill time —
+    // and it provably holds no content: hash + counts only
     assert s.jobs[store_job_index(s, 1)].state == JOB_RUNNING
+    assert s.jobs[store_job_index(s, 1)].prompt == ""
+    assert s.jobs[store_job_index(s, 1)].prompt_hash == content_hash("hi")
     store_recover(mut s)
-    assert s.jobs[store_job_index(s, 1)].state == JOB_QUEUED
+    assert s.jobs[store_job_index(s, 1)].state == JOB_FAILED
     assert s.ledger.len() == 0
+    // the failed job cannot be pulled, and its key is reusable: the
+    // retry is a NEW job, which completes and charges exactly once
+    assert store_pull(mut s, "prov-1", persist_test_models(), 0) == 0
+    let retry = store_submit(mut s, "alpha", "deepseek-flash", "hi", 100, "k1")
+    assert retry != 1
     let pulled = store_pull(mut s, "prov-1", persist_test_models(), 0)
-    assert pulled == 1
-    let _ = store_chunk(mut s, 1, "one two three four", 0)
-    assert store_complete(mut s, 1, 4, 0)
+    assert pulled == retry
+    let _ = store_chunk(mut s, retry, "one two three four", 0)
+    assert store_complete(mut s, retry, 4, 0, 0)
     assert s.ledger.len() == 1
     assert s.ledger[0].tokens == 4
 }
@@ -649,14 +739,14 @@ test "postgres: append + snapshot + reload reproduces state (standby_test)" {
                 let s = Store.new(DEFAULT_RATIO)
                 let p = Persist.new(pg, 0, 3)
                 let qa = store_add_queue(mut s, "pgtest", hash_api_key("sk-standby-pgtest"))
-                persist_note(mut p, s, ev_queue_body("pgtest", hash_api_key("sk-standby-pgtest"), s.queues[qa].budget, s.queues[qa].maint_rate))
+                persist_note(mut p, s, ev_queue_body("pgtest", hash_api_key("sk-standby-pgtest"), s.queues[qa].budget, s.queues[qa].maint_rate, s.queues[qa].tier, s.queues[qa].net))
                 let j1 = store_submit(mut s, "pgtest", "deepseek-flash", "pg round trip", 100, "k1")
                 persist_note(mut p, s, ev_submit_body(s.jobs[store_job_index(s, j1)]))
                 let pulled = store_pull(mut s, "prov-1", persist_test_models(), 0)
                 assert pulled == j1
                 persist_note(mut p, s, ev_pull_body(j1, "prov-1"))
                 let _ = store_chunk(mut s, j1, "one two three", 0)
-                assert store_complete(mut s, j1, 999999, 0)
+                assert store_complete(mut s, j1, 999999, 0, 0)
                 persist_note(mut p, s, ev_complete_body(s.jobs[store_job_index(s, j1)]))
                 store_tick(mut s)
                 persist_note(mut p, s, ev_tick_body())
@@ -690,6 +780,8 @@ fn sample_deposit() -> Deposit {
         currency: "usd",
         ref_tag: "angle-a",
         answers: "[{\"key\":\"queues\",\"dropdown\":{\"value\":\"1\"}}]",
+        payment_intent: "pi_smoke_1",
+        refunded: false,
     }
 }
 
@@ -701,23 +793,28 @@ test "stripe: a deposit provisions once — replaying its event changes nothing"
     let s = Store.new(DEFAULT_RATIO)
     let d = sample_deposit()
     let kh = hash_api_key("sk-standby-from-stripe")
-    let qi = store_record_deposit(mut s, d, kh, store_budget(DEFAULT_RATIO), store_maint_rate())
+    // deposits are FOUNDING tier: budget + maintenance come from the
+    // founding numbers (audit gap 4.6), never the standard ones
+    let qi = store_record_deposit(mut s, d, kh, store_budget_tier(TIER_FOUNDING, DEFAULT_RATIO), store_maint_rate_tier(TIER_FOUNDING), TIER_FOUNDING)
     assert qi != std.u64.MAX
     assert s.queues.len() == 1
     assert s.deposits.len() == 1
+    assert s.queues[qi].tier == TIER_FOUNDING
+    assert s.queues[qi].net == NET_FOUNDING
+    assert s.queues[qi].budget == store_budget_tier(TIER_FOUNDING, DEFAULT_RATIO)
     assert store_stripe_seen(s, "evt_smoke_1")
     assert !store_stripe_seen(s, "evt_other")
     // the provisioned queue authenticates with the recorded hash only
     assert store_queue_by_key(s, kh) == qi
     // second recording attempt: refused, state untouched
-    let again = store_record_deposit(mut s, sample_deposit(), hash_api_key("sk-standby-different"), store_budget(DEFAULT_RATIO), store_maint_rate())
+    let again = store_record_deposit(mut s, sample_deposit(), hash_api_key("sk-standby-different"), store_budget(DEFAULT_RATIO), store_maint_rate(), TIER_STANDARD)
     assert again == std.u64.MAX
     assert s.queues.len() == 1
     assert s.deposits.len() == 1
     assert store_queue_by_key(s, hash_api_key("sk-standby-different")) == std.u64.MAX
 
     // and the persisted event replays into a fresh store identically
-    let line = "7\t${ev_deposit_body(sample_deposit(), kh, store_budget(DEFAULT_RATIO), store_maint_rate())}"
+    let line = "7\t${ev_deposit_body(sample_deposit(), kh, store_budget_tier(TIER_FOUNDING, DEFAULT_RATIO), store_maint_rate_tier(TIER_FOUNDING))}"
     let r = Store.new(DEFAULT_RATIO)
     let applied = store_apply_event(mut r, line)
     assert applied == 7
@@ -728,10 +825,14 @@ test "stripe: a deposit provisions once — replaying its event changes nothing"
     assert r.deposits[0].amount_cents == 5000
     assert r.deposits[0].ref_tag == "angle-a"
     assert r.deposits[0].answers.contains("queues")
+    assert r.deposits[0].payment_intent == "pi_smoke_1"
+    assert !r.deposits[0].refunded
     let rqi = store_queue_index(r, stripe_queue_id("evt_smoke_1"))
     assert rqi != std.u64.MAX
     assert r.queues[rqi].key_hash == kh
-    assert r.queues[rqi].budget == store_budget(DEFAULT_RATIO)
+    // replay derives the tier from the event: founding budget, not standard
+    assert r.queues[rqi].tier == TIER_FOUNDING
+    assert r.queues[rqi].budget == store_budget_tier(TIER_FOUNDING, DEFAULT_RATIO)
     // replaying the same line again (duplicated log tail) is a no-op
     let _ = store_apply_event(mut r, line)
     assert r.queues.len() == 1
@@ -741,7 +842,7 @@ test "stripe: a deposit provisions once — replaying its event changes nothing"
 test "stripe: deposits and seen markers survive a snapshot round-trip" {
     let s = Store.new(DEFAULT_RATIO)
     let kh = hash_api_key("sk-standby-from-stripe")
-    let _ = store_record_deposit(mut s, sample_deposit(), kh, store_budget(DEFAULT_RATIO), store_maint_rate())
+    let _ = store_record_deposit(mut s, sample_deposit(), kh, store_budget_tier(TIER_FOUNDING, DEFAULT_RATIO), store_maint_rate_tier(TIER_FOUNDING), TIER_FOUNDING)
     let text = snapshot_text(s, 9)
     let loaded = parse_snapshot(text)
     assert loaded.ok
@@ -752,8 +853,44 @@ test "stripe: deposits and seen markers survive a snapshot round-trip" {
     assert r.deposits[0].email == "buyer@example.com"
     assert r.deposits[0].amount_cents == 5000
     assert r.deposits[0].answers == s.deposits[0].answers
+    assert r.deposits[0].payment_intent == "pi_smoke_1"
+    assert !r.deposits[0].refunded
     assert store_stripe_seen(r, "evt_smoke_1")
     assert r.stripe_events.len() == 1 // deposit marker + stripevt line dedupe
-    // the queue came back from its own snapshot line, key hash intact
+    // the queue came back from its own snapshot line, key hash intact,
+    // with its founding tier and net restored
     assert store_queue_by_key(r, kh) != std.u64.MAX
+    let rqi = store_queue_index(r, stripe_queue_id("evt_smoke_1"))
+    assert r.queues[rqi].tier == TIER_FOUNDING
+    assert r.queues[rqi].net == NET_FOUNDING
+}
+
+test "stripe: a refund revokes the deposit queue and replays idempotently" {
+    // Fix F at the store level: charge.refunded for a deposit's
+    // payment intent marks the deposit refunded and revokes the
+    // queue's key; the same event redelivered (or replayed) is a
+    // no-op, and an unknown payment intent matches nothing.
+    let s = Store.new(DEFAULT_RATIO)
+    let kh = hash_api_key("sk-standby-from-stripe")
+    let qi = store_record_deposit(mut s, sample_deposit(), kh, store_budget_tier(TIER_FOUNDING, DEFAULT_RATIO), store_maint_rate_tier(TIER_FOUNDING), TIER_FOUNDING)
+    assert qi != std.u64.MAX
+    let qid = s.queues[qi].id.clone()
+    assert store_record_refund(mut s, "evt_refund_0", "pi_unknown") == ""
+    assert store_record_refund(mut s, "evt_refund_1", "pi_smoke_1") == qid
+    assert s.deposits[0].refunded
+    assert store_queue_by_key(s, kh) == std.u64.MAX // the key is dead
+    // redelivery of the same refund event: no-op, nothing changes
+    assert store_record_refund(mut s, "evt_refund_1", "pi_smoke_1") == ""
+    assert s.queues.len() == 1
+    // event replay reproduces the revoked state from scratch
+    let replayed = Store.new(DEFAULT_RATIO)
+    let _ = store_apply_event(mut replayed, "1\t${ev_deposit_body(sample_deposit(), kh, store_budget_tier(TIER_FOUNDING, DEFAULT_RATIO), store_maint_rate_tier(TIER_FOUNDING))}")
+    assert store_apply_event(mut replayed, "2\t${ev_refund_body("evt_refund_1", "pi_smoke_1")}") == 2
+    assert replayed.deposits[0].refunded
+    assert store_queue_by_key(replayed, kh) == std.u64.MAX
+    // and through a snapshot round trip
+    let loaded = parse_snapshot(snapshot_text(s, 3))
+    assert loaded.ok
+    assert loaded.store.deposits[0].refunded
+    assert store_queue_by_key(loaded.store, kh) == std.u64.MAX
 }

@@ -1,5 +1,6 @@
 standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
 fresh state in Postgres (no snapshot or events found)
+WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
 stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
 == health ==
 {"ok": true}
@@ -23,9 +24,9 @@ pulled job 1 model=deepseek-flash queue=smoke
   complete (reported_tokens=999999) -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
 stub provider finished: 1 job(s)
 == 5. retry with the same Idempotency-Key: reattaches, completes ==
-{"id": "chatcmpl-1", "object": "chat.completion", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "message": {"role": "assistant", "content": "The queue wait is over: generation complete."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 2, "completion_tokens": 7, "total_tokens": 9}}
+{"id": "chatcmpl-1", "object": "chat.completion", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "message": {"role": "assistant", "content": "The queue wait is over: generation complete."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12, "prompt_tokens_details": {"cached_tokens": 0}}}
 == 6. async job: submit (202), provider runs, poll to completion ==
-{"id": 2, "object": "job", "status": "queued", "model": "glm-5.3", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "value_cents": 0, "result": null}
+{"id": 2, "object": "job", "status": "queued", "model": "glm-5.3", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "prompt_tokens": 2, "cached_tokens": 0, "value_cents": 0, "result": null}
 heartbeat -> 200
 pulled job 2 model=glm-5.3 queue=smoke
   chunk 'The queue ' -> gateway counted_total=2
@@ -33,7 +34,7 @@ pulled job 2 model=glm-5.3 queue=smoke
   chunk 'generation complete.' -> gateway counted_total=7
   complete (reported_tokens=999999) -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
 stub provider finished: 1 job(s)
-{"id": 2, "object": "job", "status": "completed", "model": "glm-5.3", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "value_cents": 0, "result": "The queue wait is over: generation complete."}
+{"id": 2, "object": "job", "status": "completed", "model": "glm-5.3", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "prompt_tokens": 2, "cached_tokens": 0, "value_cents": 0, "result": "The queue wait is over: generation complete."}
 == 7. streaming completion, provider serving concurrently ==
 heartbeat -> 200
 pulled job 3 model=deepseek-flash queue=smoke
@@ -54,11 +55,11 @@ data: [DONE]
 == 8. cross-queue isolation + revocation ==
 {"ok": true, "queue": "other"}
 == 9. queue status + metrics (pre-kill snapshot of truth) ==
-{"queue": "smoke", "score": 99.999895, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 3}
-{"tick": 0, "queues": 2, "jobs": 3, "ledger_entries": 3, "providers": 1, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 9.527737677871727e-8, "gateway_tokens_total": 21, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0}}
+{"queue": "smoke", "score": 99.9998425, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 3}
+{"tick": 0, "queues": 2, "jobs": 3, "ledger_entries": 3, "providers": 1, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 1.429160651680759e-7, "gateway_tokens_total": 21, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0}}
 == 10. leave one job queued and one in-flight, then kill -9 ==
-{"id": 4, "object": "job", "status": "running", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "value_cents": 0, "result": null}
-server killed (pid was 8341)
+{"id": 4, "object": "job", "status": "running", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "prompt_tokens": 4, "cached_tokens": 0, "value_cents": 0, "result": null}
+server killed (pid was 24369)
 == 11. restart: state, ledger, keys and revocation all survive ==
 NOTICE:  relation "standby_events" already exists, skipping
 NOTICE:  relation "standby_snapshots" already exists, skipping
@@ -70,30 +71,38 @@ NOTICE:  relation "queue_members" already exists, skipping
 NOTICE:  relation "queue_members_user_idx" already exists, skipping
 standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
 state restored from Postgres: 2 queue(s), 5 job(s), 3 ledger entries, next event seq 15
+WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
 stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
-{"queue": "smoke", "score": 99.999895, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 3}
-{"tick": 0, "queues": 2, "jobs": 5, "ledger_entries": 3, "providers": 0, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 9.527737677871727e-8, "gateway_tokens_total": 21, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0}}
-{"id": 4, "object": "job", "status": "queued", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "value_cents": 0, "result": null}
-{"id": 4, "object": "job", "status": "queued", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "value_cents": 0, "result": null}
-== 12. reattach to a pre-crash completed job still answers ==
-{"id": "chatcmpl-1", "object": "chat.completion", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "message": {"role": "assistant", "content": "The queue wait is over: generation complete."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 2, "completion_tokens": 7, "total_tokens": 9}}
-== 13. the two crash-surviving jobs now complete, charged once each ==
+{"queue": "smoke", "score": 99.9998425, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 3}
+{"tick": 0, "queues": 2, "jobs": 5, "ledger_entries": 3, "providers": 0, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 1.429160651680759e-7, "gateway_tokens_total": 21, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0}}
+{"id": 4, "object": "job", "status": "failed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "prompt_tokens": 4, "cached_tokens": 0, "value_cents": 0, "result": null}
+{"id": 4, "object": "job", "status": "failed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "prompt_tokens": 4, "cached_tokens": 0, "value_cents": 0, "result": null}
+== 12. reattach to a pre-crash completed job: 410, the result is gone by design ==
+HTTP/1.1 410 Gone
+Content-Type: application/json
+Content-Length: 180
+Connection: close
+
+{"error": {"message": "job 1 completed but its result is no longer retained (zero-retention policy); resubmit with a new Idempotency-Key for a fresh run", "type": "standby_error"}}
+== 13. the failed jobs stay uncharged; fresh resubmissions complete, charged once each ==
+{"id": 4, "object": "job", "status": "failed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "prompt_tokens": 4, "cached_tokens": 0, "value_cents": 0, "result": null}
+{"id": 5, "object": "job", "status": "failed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "prompt_tokens": 5, "cached_tokens": 0, "value_cents": 0, "result": null}
 heartbeat -> 200
-pulled job 4 model=deepseek-flash queue=smoke
+pulled job 6 model=deepseek-flash queue=smoke
   chunk 'The queue ' -> gateway counted_total=2
   chunk 'wait is over: ' -> gateway counted_total=5
   chunk 'generation complete.' -> gateway counted_total=7
   complete (reported_tokens=999999) -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
-pulled job 5 model=deepseek-flash queue=smoke
+pulled job 7 model=deepseek-flash queue=smoke
   chunk 'The queue ' -> gateway counted_total=2
   chunk 'wait is over: ' -> gateway counted_total=5
   chunk 'generation complete.' -> gateway counted_total=7
   complete (reported_tokens=999999) -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
 stub provider finished: 2 job(s)
-{"id": 4, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "value_cents": 0, "result": "The queue wait is over: generation complete."}
-{"id": 5, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "value_cents": 0, "result": "The queue wait is over: generation complete."}
-{"tick": 0, "queues": 2, "jobs": 5, "ledger_entries": 5, "providers": 1, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 1.429160651680759e-7, "gateway_tokens_total": 35, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0}}
-{"queue": "smoke", "score": 99.99984249999999, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 5}
+{"id": 6, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "prompt_tokens": 4, "cached_tokens": 0, "value_cents": 0, "result": "The queue wait is over: generation complete."}
+{"id": 7, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "prompt_tokens": 5, "cached_tokens": 0, "value_cents": 0, "result": "The queue wait is over: generation complete."}
+{"tick": 0, "queues": 2, "jobs": 7, "ledger_entries": 5, "providers": 1, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 2.211796246648794e-7, "gateway_tokens_total": 35, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0}}
+{"queue": "smoke", "score": 99.99975625, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 5}
 == 14. snapshot path: tiny snapshot cadence, kill -9, reboot ==
 NOTICE:  relation "standby_events" already exists, skipping
 NOTICE:  relation "standby_snapshots" already exists, skipping
@@ -104,10 +113,11 @@ NOTICE:  relation "sessions_user_idx" already exists, skipping
 NOTICE:  relation "queue_members" already exists, skipping
 NOTICE:  relation "queue_members_user_idx" already exists, skipping
 standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
-state restored from Postgres: 2 queue(s), 5 job(s), 5 ledger entries, next event seq 19
+state restored from Postgres: 2 queue(s), 7 job(s), 5 ledger entries, next event seq 21
+WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
 stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
 heartbeat -> 200
-pulled job 6 model=deepseek-flash queue=smoke
+pulled job 8 model=deepseek-flash queue=smoke
   chunk 'The queue ' -> gateway counted_total=2
   chunk 'wait is over: ' -> gateway counted_total=5
   chunk 'generation complete.' -> gateway counted_total=7
@@ -123,11 +133,12 @@ NOTICE:  relation "sessions_user_idx" already exists, skipping
 NOTICE:  relation "queue_members" already exists, skipping
 NOTICE:  relation "queue_members_user_idx" already exists, skipping
 standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
-state restored from Postgres: 2 queue(s), 6 job(s), 6 ledger entries, next event seq 22
+state restored from Postgres: 2 queue(s), 8 job(s), 6 ledger entries, next event seq 24
+WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
 stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
-{"queue": "smoke", "score": 99.99981624999998, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 6}
-{"id": 6, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "value_cents": 0, "result": "The queue wait is over: generation complete."}
-{"tick": 0, "queues": 2, "jobs": 6, "ledger_entries": 6, "providers": 1, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 1.6673540936275522e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0}}
+{"queue": "smoke", "score": 99.9997225, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 6}
+{"id": 8, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "prompt_tokens": 2, "cached_tokens": 0, "value_cents": 0, "result": null}
+{"tick": 0, "queues": 2, "jobs": 8, "ledger_entries": 6, "providers": 1, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 2.5180449577232424e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0}}
 == 15. stripe webhook: disabled without the secret -> 404 ==
 HTTP 404
 {"error": {"message": "stripe webhook is not enabled", "type": "standby_error"}}
@@ -141,17 +152,18 @@ NOTICE:  relation "sessions_user_idx" already exists, skipping
 NOTICE:  relation "queue_members" already exists, skipping
 NOTICE:  relation "queue_members_user_idx" already exists, skipping
 standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
-state restored from Postgres: 2 queue(s), 6 job(s), 6 ledger entries, next event seq 22
+state restored from Postgres: 2 queue(s), 8 job(s), 6 ledger entries, next event seq 24
+WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
 stripe webhook enabled: POST /webhooks/stripe provisions for product prod_Vv1006Q5ezbk8u
 HTTP 200
 {"received": true, "queue": "q-58a0d2bdc9d00881fa67a4c5"}
 deposit provisioned queue q-58a0d2bdc9d00881fa67a4c5; key delivered via outbox (0600)
-{"queue": "q-58a0d2bdc9d00881fa67a4c5", "score": 100.0, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 0}
-{"tick": 0, "queues": 3, "jobs": 6, "ledger_entries": 6, "providers": 1, "deposits": 1, "stripe_events": 1, "worst_cost_fraction": 1.6673540936275522e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0}}
+{"queue": "q-58a0d2bdc9d00881fa67a4c5", "score": 100.0, "served_cents": 0, "budget_cents": 28204, "in_flight": 0, "jobs_done": 0}
+{"tick": 0, "queues": 3, "jobs": 8, "ledger_entries": 6, "providers": 1, "deposits": 1, "stripe_events": 1, "worst_cost_fraction": 2.5180449577232424e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0}}
 == 17. stripe webhook: redelivery of the same event provisions nothing twice ==
 HTTP 200
 {"received": true, "duplicate": true}
-{"tick": 0, "queues": 3, "jobs": 6, "ledger_entries": 6, "providers": 1, "deposits": 1, "stripe_events": 1, "worst_cost_fraction": 1.6673540936275522e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0}}
+{"tick": 0, "queues": 3, "jobs": 8, "ledger_entries": 6, "providers": 1, "deposits": 1, "stripe_events": 1, "worst_cost_fraction": 2.5180449577232424e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0}}
 == 18. stripe webhook: bad signature / stale / wrong product / other type ==
 HTTP 400
 {"error": {"message": "stripe signature verification failed", "type": "standby_error"}}
@@ -165,7 +177,7 @@ HTTP 200
 {"received": true, "ignored": "product"}
 HTTP 200
 {"received": true, "ignored": "event type"}
-{"tick": 0, "queues": 3, "jobs": 6, "ledger_entries": 6, "providers": 1, "deposits": 1, "stripe_events": 1, "worst_cost_fraction": 1.6673540936275522e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0}}
+{"tick": 0, "queues": 3, "jobs": 8, "ledger_entries": 6, "providers": 1, "deposits": 1, "stripe_events": 1, "worst_cost_fraction": 2.5180449577232424e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0}}
 == 19. stripe webhook: deposits survive kill -9; redelivery stays deduped ==
 NOTICE:  relation "standby_events" already exists, skipping
 NOTICE:  relation "standby_snapshots" already exists, skipping
@@ -176,15 +188,16 @@ NOTICE:  relation "sessions_user_idx" already exists, skipping
 NOTICE:  relation "queue_members" already exists, skipping
 NOTICE:  relation "queue_members_user_idx" already exists, skipping
 standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
-state restored from Postgres: 3 queue(s), 6 job(s), 6 ledger entries, next event seq 23
+state restored from Postgres: 3 queue(s), 8 job(s), 6 ledger entries, next event seq 25
+WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
 stripe webhook enabled: POST /webhooks/stripe provisions for product prod_Vv1006Q5ezbk8u
-{"tick": 0, "queues": 3, "jobs": 6, "ledger_entries": 6, "providers": 1, "deposits": 1, "stripe_events": 1, "worst_cost_fraction": 1.6673540936275522e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0}}
+{"tick": 0, "queues": 3, "jobs": 8, "ledger_entries": 6, "providers": 1, "deposits": 1, "stripe_events": 1, "worst_cost_fraction": 2.5180449577232424e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0}}
 HTTP 200
 {"received": true, "duplicate": true}
-{"queue": "q-58a0d2bdc9d00881fa67a4c5", "score": 100.0, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 0}
+{"queue": "q-58a0d2bdc9d00881fa67a4c5", "score": 100.0, "served_cents": 0, "budget_cents": 28204, "in_flight": 0, "jobs_done": 0}
 HTTP 200
 {"received": true, "queue": "q-a085912300c6e44294519796"}
-{"tick": 0, "queues": 4, "jobs": 6, "ledger_entries": 6, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 1.6673540936275522e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0}}
+{"tick": 0, "queues": 4, "jobs": 8, "ledger_entries": 6, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 2.5180449577232424e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0}}
 mock-oauth: listening on 127.0.0.1:8796
 == mock oauth provider up on http://127.0.0.1:8796 ==
 == 20. OAuth e2e: GitHub login through the mock provider ==
@@ -211,7 +224,7 @@ mock-oauth: google token: code mock-google-7 exchanged -> mock-at-google-8
 mock-oauth: google userinfo -> {'sub': 'g-888', 'email': 'dev@example.com', 'email_verified': False, 'name': 'Copy Cat'}
 {"user": {"id": 2, "email": "", "display_name": "Copy Cat"}, "identities": [{"provider": "google", "subject": "g-888"}], "queues": []}
 == 23. queue membership: provisioning with an OAuth owner ==
-{"queue": "portalq", "api_key": "sk-standby-b1a46cf5bb6c70bba792e8e7b4acfede7b33e38f190a918d", "owner_user_id": 1}
+{"queue": "portalq", "api_key": "sk-standby-d4dc770af61632b27808eff4bf9684454a59c231845953a2", "tier": "standard", "owner_user_id": 1}
 {"user": {"id": 1, "email": "dev@example.com", "display_name": "Dev One"}, "identities": [{"provider": "github", "subject": "424242"}, {"provider": "google", "subject": "g-777"}], "queues": [{"queue": "portalq", "role": "owner"}]}
 == 24. OAuth session survives kill -9; logout revokes ==
 NOTICE:  relation "standby_events" already exists, skipping
@@ -223,23 +236,24 @@ NOTICE:  relation "sessions_user_idx" already exists, skipping
 NOTICE:  relation "queue_members" already exists, skipping
 NOTICE:  relation "queue_members_user_idx" already exists, skipping
 standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
-state restored from Postgres: 5 queue(s), 6 job(s), 6 ledger entries, next event seq 25
+state restored from Postgres: 5 queue(s), 8 job(s), 6 ledger entries, next event seq 27
+WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
 stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
 {"user": {"id": 1, "email": "dev@example.com", "display_name": "Dev One"}, "identities": [{"provider": "github", "subject": "424242"}, {"provider": "google", "subject": "g-777"}], "queues": [{"queue": "portalq", "role": "owner"}]}
 == 25. portal pages are served same-origin by the gateway ==
 == 26. no-Idempotency-Key chat: fingerprint path serves, reattaches (fix 1) ==
 heartbeat -> 200
-pulled job 7 model=deepseek-flash queue=smoke
+pulled job 9 model=deepseek-flash queue=smoke
   chunk 'The queue ' -> gateway counted_total=2
   chunk 'wait is over: ' -> gateway counted_total=5
   chunk 'generation complete.' -> gateway counted_total=7
   complete (reported_tokens=999999) -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
 stub provider finished: 1 job(s)
-{"id": "chatcmpl-7", "object": "chat.completion", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "message": {"role": "assistant", "content": "The queue wait is over: generation complete."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 3, "completion_tokens": 7, "total_tokens": 10}}
+{"id": "chatcmpl-9", "object": "chat.completion", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "message": {"role": "assistant", "content": "The queue wait is over: generation complete."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 6, "completion_tokens": 7, "total_tokens": 13, "prompt_tokens_details": {"cached_tokens": 0}}}
 {"ok": true}
-{"id": "chatcmpl-7", "object": "chat.completion", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "message": {"role": "assistant", "content": "The queue wait is over: generation complete."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 3, "completion_tokens": 7, "total_tokens": 10}}
+{"id": "chatcmpl-9", "object": "chat.completion", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "message": {"role": "assistant", "content": "The queue wait is over: generation complete."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 6, "completion_tokens": 7, "total_tokens": 13, "prompt_tokens_details": {"cached_tokens": 0}}}
 heartbeat -> 200
-pulled job 8 model=deepseek-flash queue=smoke
+pulled job 10 model=deepseek-flash queue=smoke
   chunk 'The queue ' -> gateway counted_total=2
   chunk 'wait is over: ' -> gateway counted_total=5
   chunk 'generation complete.' -> gateway counted_total=7
@@ -264,28 +278,101 @@ NOTICE:  relation "sessions_user_idx" already exists, skipping
 NOTICE:  relation "queue_members" already exists, skipping
 NOTICE:  relation "queue_members_user_idx" already exists, skipping
 standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
-state restored from Postgres: 5 queue(s), 8 job(s), 8 ledger entries, next event seq 31
+state restored from Postgres: 5 queue(s), 10 job(s), 8 ledger entries, next event seq 33
+WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
 stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
-{"id": 9, "object": "job", "status": "running", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "value_cents": 0, "result": null}
+{"id": 11, "object": "job", "status": "running", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "prompt_tokens": 2, "cached_tokens": 0, "value_cents": 0, "result": null}
 ghost provider vanishes; waiting out the 3s lease (+ sweep margin)
-{"id": 9, "object": "job", "status": "queued", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "value_cents": 0, "result": null}
+{"id": 11, "object": "job", "status": "queued", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "prompt_tokens": 2, "cached_tokens": 0, "value_cents": 0, "result": null}
 heartbeat -> 200
-pulled job 9 model=deepseek-flash queue=smoke
+pulled job 11 model=deepseek-flash queue=smoke
   chunk 'The queue ' -> gateway counted_total=2
   chunk 'wait is over: ' -> gateway counted_total=5
   chunk 'generation complete.' -> gateway counted_total=7
   complete (reported_tokens=999999) -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
 stub provider finished: 1 job(s)
-{"id": 9, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "value_cents": 0, "result": "The queue wait is over: generation complete."}
-{"tick": 0, "queues": 5, "jobs": 9, "ledger_entries": 9, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 2.3819344194679316e-7, "gateway_tokens_total": 63, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0}}
+{"id": 11, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "prompt_tokens": 2, "cached_tokens": 0, "value_cents": 0, "result": "The queue wait is over: generation complete."}
+{"tick": 0, "queues": 5, "jobs": 11, "ledger_entries": 9, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 3.7090121674572085e-7, "gateway_tokens_total": 63, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0}}
 == 28. lease extension: a slow-but-alive provider keeps its job past the nominal lease ==
 {"counted_total": 2}
 {"counted_total": 5}
-{"id": 10, "object": "job", "status": "running", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 5, "reported_tokens": 0, "value_cents": 0, "result": null}
+{"id": 12, "object": "job", "status": "running", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 5, "reported_tokens": 0, "prompt_tokens": 2, "cached_tokens": 0, "value_cents": 0, "result": null}
 {"ok": true, "gateway_tokens": 7, "value_cents": 0}
-== 29. advisory cached_tokens: metrics show the claim, accounting ignores it ==
+== 29. cached_tokens: priced at 10% of list, claim CAPPED at prompt_tokens ==
 {"ok": true, "gateway_tokens": 3, "value_cents": 0}
-{"tick": 0, "queues": 5, "jobs": 11, "ledger_entries": 11, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 2.7222107651062076e-7, "gateway_tokens_total": 73, "cached_tokens_total": 1234, "cached_tokens_by_queue": {"smoke": 1234, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0}}
+{"id": 13, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 3, "reported_tokens": 3, "prompt_tokens": 2000, "cached_tokens": 1234, "value_cents": 0, "result": "alpha beta gamma"}
+{"tick": 0, "queues": 5, "jobs": 13, "ledger_entries": 11, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 3.4381521963291407e-6, "gateway_tokens_total": 73, "cached_tokens_total": 1234, "cached_tokens_by_queue": {"smoke": 1234, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0}}
 {"ok": true, "gateway_tokens": 2, "value_cents": 0}
-{"tick": 0, "queues": 5, "jobs": 12, "ledger_entries": 12, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 2.7902660342338623e-7, "gateway_tokens_total": 75, "cached_tokens_total": 1000001233, "cached_tokens_by_queue": {"smoke": 1000001233, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0}}
+{"id": 14, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 2, "reported_tokens": 999999, "prompt_tokens": 2, "cached_tokens": 2, "value_cents": 0, "result": "delta epsilon"}
+{"tick": 0, "queues": 5, "jobs": 14, "ledger_entries": 12, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 3.4456382759331827e-6, "gateway_tokens_total": 75, "cached_tokens_total": 1236, "cached_tokens_by_queue": {"smoke": 1236, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0}}
+== 30. chat completions: a 4-message conversation reaches the provider whole (Fix C) ==
+{"job_id": 15, "model": "deepseek-flash", "queue": "smoke", "prompt": "[{\"role\": \"system\", \"content\": \"be terse\"}, {\"role\": \"user\", \"content\": \"first question\"}, {\"role\": \"assistant\", \"content\": \"first answer\"}, {\"role\": \"user\", \"content\": \"second question\"}]", "max_tokens": 1024}
+{"id": "chatcmpl-15", "object": "chat.completion", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "message": {"role": "assistant", "content": "all four turns seen"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24, "prompt_tokens_details": {"cached_tokens": 0}}}
+== 31. input tokens are priced: a big-prompt job's value includes the prompt (Fix D) ==
+{"id": 16, "object": "job", "status": "completed", "model": "kimi-pro", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 7, "prompt_tokens": 20000, "cached_tokens": 5000, "value_cents": 14, "result": "one two three four five six seven"}
+== 32. zero data retention: a canary prompt/result appears NOWHERE durable (Fix A) ==
+NOTICE:  relation "standby_events" already exists, skipping
+NOTICE:  relation "standby_snapshots" already exists, skipping
+NOTICE:  relation "users" already exists, skipping
+NOTICE:  relation "oauth_identities" already exists, skipping
+NOTICE:  relation "sessions" already exists, skipping
+NOTICE:  relation "sessions_user_idx" already exists, skipping
+NOTICE:  relation "queue_members" already exists, skipping
+NOTICE:  relation "queue_members_user_idx" already exists, skipping
+standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
+state restored from Postgres: 5 queue(s), 17 job(s), 15 ledger entries, next event seq 55
+WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
+stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
+canary absent from standby_events, standby_snapshots and gateway data files
+{"id": 17, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 3, "reported_tokens": 3, "prompt_tokens": 4, "cached_tokens": 0, "value_cents": 0, "result": null}
+NOTICE:  relation "standby_events" already exists, skipping
+NOTICE:  relation "standby_snapshots" already exists, skipping
+NOTICE:  relation "users" already exists, skipping
+NOTICE:  relation "oauth_identities" already exists, skipping
+NOTICE:  relation "sessions" already exists, skipping
+NOTICE:  relation "sessions_user_idx" already exists, skipping
+NOTICE:  relation "queue_members" already exists, skipping
+NOTICE:  relation "queue_members_user_idx" already exists, skipping
+standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
+state restored from Postgres: 5 queue(s), 19 job(s), 15 ledger entries, next event seq 58
+WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
+stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
+{"id": 18, "object": "job", "status": "failed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "prompt_tokens": 5, "cached_tokens": 0, "value_cents": 0, "result": null}
+{"id": 19, "object": "job", "status": "failed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "prompt_tokens": 5, "cached_tokens": 0, "value_cents": 0, "result": null}
+== 33. provider secret: /internal/* requires X-Provider-Secret when configured (Fix E) ==
+NOTICE:  relation "standby_events" already exists, skipping
+NOTICE:  relation "standby_snapshots" already exists, skipping
+NOTICE:  relation "users" already exists, skipping
+NOTICE:  relation "oauth_identities" already exists, skipping
+NOTICE:  relation "sessions" already exists, skipping
+NOTICE:  relation "sessions_user_idx" already exists, skipping
+NOTICE:  relation "queue_members" already exists, skipping
+NOTICE:  relation "queue_members_user_idx" already exists, skipping
+standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
+state restored from Postgres: 5 queue(s), 19 job(s), 15 ledger entries, next event seq 58
+provider routes authenticated (STANDBY_PROVIDER_SECRET is set)
+stripe webhook enabled: POST /webhooks/stripe provisions for product prod_Vv1006Q5ezbk8u
+heartbeat -> 200
+pulled job 20 model=deepseek-flash queue=smoke
+  chunk 'The queue ' -> gateway counted_total=2
+  chunk 'wait is over: ' -> gateway counted_total=5
+  chunk 'generation complete.' -> gateway counted_total=7
+  complete (reported_tokens=999999) -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
+stub provider finished: 1 job(s)
+{"id": 20, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "prompt_tokens": 3, "cached_tokens": 0, "value_cents": 0, "result": "The queue wait is over: generation complete."}
+== 34. refunds revoke: charge.refunded kills the deposit queue's key (Fix F) ==
+HTTP 200
+{"received": true, "queue": "q-a03f2d786641a1bc709e45e1"}
+{"tick": 0, "queues": 6, "jobs": 20, "ledger_entries": 16, "providers": 1, "deposits": 3, "stripe_events": 3, "worst_cost_fraction": 0.0003201850690864095, "gateway_tokens_total": 96, "cached_tokens_total": 6236, "cached_tokens_by_queue": {"smoke": 6236, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0, "q-a03f2d786641a1bc709e45e1": 0}}
+HTTP 200
+{"received": true, "refunded": "q-a03f2d786641a1bc709e45e1"}
+HTTP 200
+{"received": true, "duplicate": true}
+HTTP 200
+{"received": true, "ignored": "refund unmatched"}
+== 35. admin provisioning tiers: founding gets the founding budget, default is standard (Fix B) ==
+{"queue": "founding-q", "api_key": "sk-standby-49ae9f251bda7e483e2ff5e84433a13af8456ce255a4dd2c", "tier": "founding"}
+{"queue": "founding-q", "score": 100.0, "served_cents": 0, "budget_cents": 28204, "in_flight": 0, "jobs_done": 0}
+{"queue": "standard-q", "api_key": "sk-standby-2a78066cd148d11312d3285fc92a0a6c5f6f27102f604bbe", "tier": "standard"}
+{"queue": "standard-q", "score": 100.0, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 0}
 == smoke done: ALL ASSERTIONS PASSED ==

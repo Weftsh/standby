@@ -110,7 +110,16 @@ the gateway store:
   completed, controller tick), inserted before the mutation's response
   goes out. The body is the tab-separated, backslash-escaped event
   format; streamed chunks are not events — the completion event
-  carries the final gateway-counted totals and result.
+  carries the final gateway-counted totals. **Zero data retention:
+  events and snapshots carry counts and a BLAKE2b-512 hash of the
+  content — never the prompt or result text itself** (the product
+  promises "we meter counts, never content"; the pre-fix format
+  embedded both texts and is the audit's gap 13.1). Job content lives
+  only in gateway memory: the prompt until completion, the result
+  until completion + `STANDBY_RESULT_TTL_SECS` (default 24h), then it
+  is pruned. Snapshot format is v2 for the same reason — a v1
+  snapshot (which embedded content) no longer parses, deliberately;
+  a dev database holding one must be reset.
 - `standby_snapshots(seq bigint PK, state text)` — full-state
   snapshot every `STANDBY_SNAPSHOT_EVERY` events (default 128),
   written with the prune of covered events in one transaction. Events
@@ -141,12 +150,21 @@ loud warning and the in-memory change stands. Timestamps cross the
 SQL boundary as `timestamptz` at microsecond precision (stored
 session timestamps can shorten by <1µs on reload, never lengthen).
 
-Boot = newest snapshot, replay newer events, then recover: jobs that
-were RUNNING at kill time return to QUEUED with their partial metering
-discarded, so they re-run and are charged exactly once (a ledger entry
-is written only by a completion event, which a killed job never
-emitted). Completed jobs, queue accounts, budgets, served totals, key
-hashes and revocations all survive a restart bit-identically.
+Boot = newest snapshot, replay newer events, then recover: **jobs
+that were unfinished (QUEUED or RUNNING) at kill time are marked
+FAILED.** Their prompts were never persisted (zero data retention),
+so they cannot be re-served — requeueing them would strand jobs whose
+content no longer exists. The client sees a failure and retries
+fresh; exactly-once charging is preserved because a ledger entry is
+written only by a completion event, which a killed job never emitted.
+This narrows TRD §2.7: its "in-flight jobs are requeued" now holds
+only for connection/provider loss inside one process (lease expiry —
+the prompt still exists there), not for gateway restarts. A completed
+job whose result the client never fetched answers its reattach with
+410 Gone after a restart (or after the retention TTL), never a
+fabricated empty completion. Completed jobs' metadata, queue
+accounts, budgets, served totals, key hashes and revocations all
+survive a restart bit-identically.
 
 One connection per gateway process (the reactor is single-threaded,
 so it is never contended). Inspecting the database:
@@ -188,21 +206,27 @@ gateway/check.sh
    and running, then `standby_test` is dropped, recreated, and given
    `db/schema.sql` (the smoke test does the same for `standby_smoke`)
 2. `blood check` — type + ownership + linear-resource checking
-3. `blood test` — the full unit suite (35 tests): solvency bound (a flooding queue can
-   never cost more than 0.95 x net revenue), maintenance whole-job gate,
-   floor fairness (max-min), liar-provider metering, idempotent reattach,
+3. `blood test` — the full unit suite (46 tests): solvency bound (a flooding queue can
+   never cost more than 0.95 x net revenue — at BOTH price tiers),
+   maintenance whole-job gate,
+   floor fairness (max-min), liar-provider metering, input-token
+   pricing (TRD §4.4 weighted value incl. the capped cached class),
+   idempotent reattach,
    score burn/regen, key-hash known answer + hash-only storage +
-   revocation, recovery-never-double-charges, the persistence suite
+   revocation, recovery-fails-unfinished-and-never-charges, content
+   retention (prompt dropped at completion, result at completion +
+   TTL), the persistence suite
    (f64 round-trip exactness, snapshot round-trip, event replay
-   reproducing live state), the Postgres integration tests (gateway:
+   reproducing live state — counts + hashes only), the Postgres integration tests (gateway:
    append + snapshot + reload; OAuth: login state syncs to the
    section-2 tables and reloads), the Stripe suite (RFC 4231 HMAC
    vectors, header parsing, tamper/stale rejection, deposit
-   provisioning + replay dedupe + snapshot round-trip), and the OAuth
+   provisioning at the founding tier + replay dedupe + snapshot
+   round-trip, refund revocation), and the OAuth
    suite (RFC 7636 PKCE vector, URL encoding, provider payload
    parsing, login/linking/expiry/logout, session-vs-key separation)
 4. `blood build` — produces `gateway/standby_gateway`
-5. `tools/smoke.sh` — boots the real server (on Postgres) and asserts 25 phases, in order:
+5. `tools/smoke.sh` — boots the real server (on Postgres) and asserts 35 phases, in order:
    phases 1-14, the core: auth negatives (no key / bad key /
    admin-token misuse -> 401), provisioning through the admin
    endpoint, the milestone-1 round trip (bounded-hold 429 +
@@ -212,13 +236,18 @@ gateway/check.sh
    recorded as 7), cross-queue isolation (404) and revocation (401),
    then `kill -9` with one job queued and one in-flight: after reboot,
    queue state, served totals, the ledger, API keys and the revocation
-   must be identical, the in-flight job must be queued again (not lost,
-   not stuck), and both surviving jobs complete with exactly one ledger
-   entry each; phase 14 repeats the reboot at a tiny snapshot cadence
-   and asserts the snapshot row and event pruning in SQL. Phases
+   must be identical, and both unfinished jobs must be FAILED (their
+   prompts were never persisted — zero data retention — so they
+   cannot be re-served; they are charged nothing, and fresh
+   resubmissions complete with exactly one ledger entry each);
+   reattaching to a pre-crash completed job answers 410 (its result
+   text is gone by design); phase 14 repeats the reboot at a tiny
+   snapshot cadence and asserts the snapshot row and event pruning in
+   SQL, plus that the restored job's result reads null. Phases
    15-19, Stripe: webhook disabled without the secret (404), a signed
    deposit event provisions a queue end-to-end (key lands in the
-   mode-600 operator outbox and works), redelivery dedupes, tampered /
+   mode-600 operator outbox and works; the queue carries the FOUNDING
+   budget), redelivery dedupes, tampered /
    stale / wrong-product / wrong-type events are refused, and
    deposits + dedupe survive `kill -9`. Phases 20-24, OAuth: a full
    GitHub login through the mock provider (302 chain, HttpOnly
@@ -228,7 +257,20 @@ gateway/check.sh
    survives `kill -9` (loaded back from the section-2 tables) until
    logout revokes it. Phase 25, portal: the three pages and the
    stylesheet return 200 from the booted server, the login page links
-   the real /auth/* routes, and path escapes get 404.
+   the real /auth/* routes, and path escapes get 404. Phases 26-29:
+   the no-Idempotency-Key fingerprint path, lease expiry and lease
+   extension, and cached-token pricing (claim capped at prompt
+   tokens, priced at 10%). Phases 30-35, the PRD fix pass: a
+   4-message chat conversation reaches the provider whole and in
+   order; a 20,000-token prompt is priced into the job's value; a
+   canary string planted in a prompt and its result appears NOWHERE
+   in `standby_events`, `standby_snapshots`, or gateway data files
+   after a snapshot cycle + restart; `/internal/*` refuses requests
+   without the provider secret (401) and serves the stub that carries
+   it; a `charge.refunded` webhook revokes the deposit queue's key
+   (redelivery deduped, unknown payment intent ignored); and admin
+   provisioning pins founding vs standard budgets (28204 vs 35265
+   cents).
 
 Prerequisite: the Blood toolchain (`~/.blood/bin/blood`, v0.0.29) and
 python3 for the stub provider. Postgres is handled by step 1. No other
@@ -250,7 +292,13 @@ per virtual controller hour), `STANDBY_RATIO` (0.55 blended cost ratio),
 (unset = admin surface disabled), `STANDBY_SNAPSHOT_EVERY` (128 events),
 `STANDBY_STRIPE_WEBHOOK_SECRET` (unset = webhook route disabled),
 `STANDBY_STRIPE_DEPOSIT_PRODUCT` (the live deposit product id),
-`STANDBY_DATA_DIR` (`./data`, operator outbox), the OAuth variables in
+`STANDBY_DATA_DIR` (`./data`, operator outbox),
+`STANDBY_PROVIDER_SECRET` (unset = `/internal/*` provider routes are
+unauthenticated, local dev only; when set, every provider route
+requires the `X-Provider-Secret` header, constant-time compared),
+`STANDBY_RESULT_TTL_SECS` (86400, how long a completed job's result
+text is kept in memory for reattach before pruning; 0 = drop at
+completion), the OAuth variables in
 the OAuth section below, and `STANDBY_PORTAL_DIR` (`../portal`).
 
 ## Provisioning queues and API keys
@@ -261,8 +309,14 @@ There is no seed queue. With `STANDBY_ADMIN_TOKEN` set:
 curl -X POST localhost:8795/admin/queues \
   -H "Authorization: Bearer $STANDBY_ADMIN_TOKEN" \
   -d '{"id": "acme"}'
-# -> 201 {"queue": "acme", "api_key": "sk-standby-<48 hex>"}
+# -> 201 {"queue": "acme", "api_key": "sk-standby-<48 hex>", "tier": "standard"}
 ```
+
+Provisioning takes an optional `"tier": "founding"` — the queue's
+budget and maintenance rate are derived from its tier's net revenue
+(standard $242.45 → B ≈ $352.65 at ratio 0.55; founding $193.90 →
+B ≈ $282.04), so the controller's 0.95×-net worst case holds per
+tier. Anything else (or absent) provisions the standard tier.
 
 The plaintext key is returned **once**, in that response. The gateway
 stores only its BLAKE2b-512 hash (in memory and in the Postgres
@@ -298,13 +352,23 @@ The route exists only when `STANDBY_STRIPE_WEBHOOK_SECRET` is set
   gets 400 (never a 500 a retry storm could wedge on).
 - On `checkout.session.completed` whose line items contain the
   deposit product (`STANDBY_STRIPE_DEPOSIT_PRODUCT`, default the live
-  founding-deposit product), exactly one queue is provisioned. The
-  queue id is derived deterministically from the Stripe event id, and
-  the queue + deposit record + seen-marker are written as ONE durable
-  deposit event in the Postgres event store — so Stripe's at-least-
-  once redelivery dedupes even across a `kill -9` restart (smoke
-  phases 16-19). Other event types are acknowledged (200) and
+  founding-deposit product), exactly one queue is provisioned — at
+  the FOUNDING tier (deposits are the $200/mo cohort; provisioning
+  them at the standard budget would break the cohort's solvency
+  bound). The session's payment intent is recorded on the deposit.
+  The queue id is derived deterministically from the Stripe event id,
+  and the queue + deposit record + seen-marker are written as ONE
+  durable deposit event in the Postgres event store — so Stripe's
+  at-least-once redelivery dedupes even across a `kill -9` restart
+  (smoke phases 16-19). Other event types are acknowledged (200) and
   ignored; other products are ignored.
+- On `charge.refunded` for a recorded deposit's payment intent, the
+  deposit is marked refunded and the provisioned queue's key is
+  REVOKED (a refunded buyer keeps no live queue), as one durable
+  refund event — redelivery dedupes like everything else. A refund
+  for an unknown payment intent is acknowledged and ignored
+  (unlogged, so a refund that beat its deposit can still match on
+  redelivery). Smoke phase 34.
 - Delivery of the new API key: appended as one JSON line to
   `<STANDBY_DATA_DIR>/outbox.jsonl`, a file the gateway forces to
   mode 0600 (it refuses to boot if it cannot). This is a DEV delivery
@@ -391,8 +455,12 @@ either side noticing.
   mock backend, and the agent, and asserts the full path end-to-end —
   streaming + non-streaming completions with gateway-side metering,
   cached-token advisory telemetry on a repeated prefix, backend death
-  mid-job (no completion; gateway-restart requeue completes it with a
+  mid-job (no completion; lease-expiry requeue completes it with a
   clean count), and gateway kill -9 (agent reconnects and resumes).
+  Note: since the zero-retention fix, a gateway RESTART fails any
+  in-flight job (its prompt is gone by design) — the inference e2e's
+  restart expectations predate that change and need revisiting on
+  that branch.
 - Two protocol gaps found while building it are recorded in
   `inference/README.md`: the gateway has no lease-expiry yet (TRD
   §2.2 specifies one; today recovery happens on gateway restart), and

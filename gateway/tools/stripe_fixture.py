@@ -16,6 +16,11 @@ Variants for the negative cases:
   --no-ref        omit client_reference_id (buyer without an angle tag)
   --no-custom-fields  omit the checkout answers
 
+With --type charge.refunded the data object is a CHARGE instead of a
+checkout session: --charge-id sets its id and --payment-intent the
+payment intent it refunds (the field the gateway matches deposits by).
+Checkout sessions carry --payment-intent too (default pi_smoke_1).
+
 Prints "HTTP <status>" followed by the response body. Local fixtures
 only — this tool never talks to Stripe.
 """
@@ -30,6 +35,26 @@ import urllib.error
 
 
 def build_event(args):
+    if args.type == "charge.refunded":
+        charge = {
+            "id": args.charge_id,
+            "object": "charge",
+            "amount": args.amount,
+            "amount_refunded": args.amount,
+            "currency": args.currency,
+            "payment_intent": args.payment_intent,
+            "refunded": True,
+            "status": "succeeded",
+        }
+        return {
+            "id": args.event_id,
+            "object": "event",
+            "api_version": "2024-06-20",
+            "created": int(time.time()),
+            "type": args.type,
+            "livemode": False,
+            "data": {"object": charge},
+        }
     session = {
         "id": args.session_id,
         "object": "checkout.session",
@@ -37,6 +62,7 @@ def build_event(args):
         "currency": args.currency,
         "customer_details": {"email": args.email, "name": "Smoke Buyer"},
         "payment_status": "paid",
+        "payment_intent": args.payment_intent,
         "status": "complete",
         "mode": "payment",
         "metadata": {},
@@ -91,6 +117,8 @@ def main():
     p.add_argument("--secret", required=True, help="webhook signing secret")
     p.add_argument("--event-id", default="evt_smoke_1")
     p.add_argument("--session-id", default="cs_test_smoke_1")
+    p.add_argument("--charge-id", default="ch_smoke_1")
+    p.add_argument("--payment-intent", default="pi_smoke_1")
     p.add_argument("--type", default="checkout.session.completed")
     p.add_argument("--product", default="prod_Vv1006Q5ezbk8u")
     p.add_argument("--email", default="buyer@example.com")
