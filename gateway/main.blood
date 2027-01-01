@@ -233,8 +233,13 @@ fn api_key_of(req: str) -> str {
 
 // FNV-1a fingerprint, hex — the reattach key when a client sends no
 // Idempotency-Key (TRD §2.7: reattach by key OR request fingerprint).
+// FNV is DEFINED over wrapping u64 arithmetic: @overflow(wrap) scopes
+// wrapping to this function only (the rest of the build keeps checked
+// arithmetic). Without it the multiply traps on overflow — which is
+// to say, on essentially every real request — and kills the reactor.
+@overflow(wrap)
 fn fingerprint(text: str) -> str {
-    let h: u64 = 1469598103934665603
+    let h: u64 = 14695981039346656037 // canonical FNV-1a 64 offset basis
     for i in 0..text.len() {
         h = (h ^ text.byte(i).to_u64()) * 1099511628211
     }
@@ -932,7 +937,25 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
     }
     if req.starts_with("GET /internal/metrics") {
         let worst = store_worst_cost_fraction(s.gw)
-        respond(mut c, "200 OK", "{\"tick\": ${s.gw.tick}, \"queues\": ${s.gw.queues.len()}, \"jobs\": ${s.gw.jobs.len()}, \"ledger_entries\": ${s.gw.ledger.len()}, \"providers\": ${s.gw.providers.len()}, \"deposits\": ${s.gw.deposits.len()}, \"stripe_events\": ${s.gw.stripe_events.len()}, \"worst_cost_fraction\": ${worst}}")
+        // Advisory cache view (TRD §4.4): providers' cached_tokens
+        // claims, summed globally and per queue, next to the
+        // gateway-counted totals they are a claim ABOUT. The claims
+        // never feed served value, cost, or payouts.
+        let cached_total = store_cached_tokens_total(s.gw)
+        let gateway_total = store_gateway_tokens_total(s.gw)
+        let by_queue = std.bytes.Bytes.with_capacity(256)
+        push_str(mut by_queue, "{")
+        for qi in 0..s.gw.queues.len() {
+            if qi > 0 {
+                push_str(mut by_queue, ", ")
+            }
+            let qid = s.gw.queues[qi].id.clone()
+            let qc = store_cached_tokens_for_queue(s.gw, qid)
+            push_str(mut by_queue, "\"${json_escape(qid)}\": ${qc}")
+        }
+        push_str(mut by_queue, "}")
+        let by_queue_text = by_queue.to_str() ?? "{}"
+        respond(mut c, "200 OK", "{\"tick\": ${s.gw.tick}, \"queues\": ${s.gw.queues.len()}, \"jobs\": ${s.gw.jobs.len()}, \"ledger_entries\": ${s.gw.ledger.len()}, \"providers\": ${s.gw.providers.len()}, \"deposits\": ${s.gw.deposits.len()}, \"stripe_events\": ${s.gw.stripe_events.len()}, \"worst_cost_fraction\": ${worst}, \"gateway_tokens_total\": ${gateway_total}, \"cached_tokens_total\": ${cached_total}, \"cached_tokens_by_queue\": ${by_queue_text}}")
         return
     }
 
@@ -1039,7 +1062,7 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
     }
     if req.starts_with("POST /internal/pull") {
         let pid = json_str(body, "provider_id")
-        let id = store_pull(mut s.gw, pid, json_models(body))
+        let id = store_pull(mut s.gw, pid, json_models(body), now)
         if id == 0 {
             push_str(mut c.outbox, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             c.phase = 2
@@ -1055,14 +1078,17 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
         let id = path_id(req, "POST /internal/jobs/")
         if req.contains("/chunk") {
             let text = json_str(body, "text")
-            let total = store_chunk(mut s.gw, id, text)
+            let total = store_chunk(mut s.gw, id, text, now)
             respond(mut c, "200 OK", "{\"counted_total\": ${total}}")
             return
         }
         if req.contains("/complete") {
             let reported = json_u64(body, "reported_tokens")
+            // ADVISORY cached-token claim (TRD §4.4): recorded on the
+            // ledger entry for the cache-hit view; accounting ignores it.
+            let cached = json_u64(body, "cached_tokens")
             let ji = store_job_index(s.gw, id)
-            if store_complete(mut s.gw, id, reported) {
+            if store_complete(mut s.gw, id, reported, cached) {
                 log_event(mut s, ev_complete_body(s.gw.jobs[ji]))
                 let j = s.gw.jobs[ji]
                 respond(mut c, "200 OK", "{\"ok\": true, \"gateway_tokens\": ${j.got_tokens}, \"value_cents\": ${cents(j.value)}}")
@@ -1250,6 +1276,12 @@ fn tick(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll,
         log_event(mut s, ev_tick_body())
         s.last_controller_ns = now
     }
+    // Lease sweep (TRD §2.2): a pulled job whose provider vanished is
+    // reclaimed and requeued here — no restart needed. Runtime-only
+    // state, so nothing is logged; the requeue is not a durable
+    // mutation (the job's submit event already describes it, and a
+    // completion event is still the only path to a ledger entry).
+    let _ = store_expire_leases(mut s.gw, now)
     let holding: Vec<i32> = Vec.new()
     {
         let items = s.clients.view_linear()
@@ -1459,6 +1491,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
         return 1
     }
     let gw = loaded.store
+    // Provider job leases (TRD §2.2): runtime-only config on the store.
+    let lease_secs = env_u64("STANDBY_LEASE_SECS", DEFAULT_LEASE_SECS)
+    gw.lease_ns = lease_secs * 1000000000
     let persist = Persist.new(move loaded.pg, loaded.seq, snap_every)
     std.sys.Stdio.eprintln("standby gateway (Blood, async reactor) listening on 127.0.0.1:${port}")
     if loaded.found {
@@ -1481,4 +1516,28 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
         _ => 1,
     }
     }
+}
+
+// ---------- tests ----------
+
+test "fingerprint: FNV-1a-64 known answers (independent implementation)" {
+    // Regression for the reactor crash found by inference-service e2e
+    // testing: the FNV multiply used checked arithmetic and trapped on
+    // overflow (i.e. on every no-Idempotency-Key chat request), and the
+    // offset basis had a dropped digit. These vectors were computed
+    // with an independent Python implementation of canonical FNV-1a-64
+    // (offset basis 14695981039346656037, prime 1099511628211, wrapping
+    // u64) and are pinned here so either bug fails loudly if it returns.
+    assert fingerprint("") == "cbf29ce484222325"
+    assert fingerprint("a") == "af63dc4c8601ec8c"
+    assert fingerprint("dev|deepseek-flash|hello world") == "15fa1ff07e556579"
+    // 515 bytes: the multiply overflows hundreds of times over this input
+    let long = std.bytes.Bytes.with_capacity(600)
+    long.push_str("q-abc|kimi-pro|")
+    for _ in 0..500 {
+        long.push_byte(120) // 'x'
+    }
+    let long_text = long.to_str() ?? ""
+    assert long_text.len() == 515
+    assert fingerprint(long_text) == "8eedbfe108543f51"
 }

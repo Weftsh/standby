@@ -47,12 +47,14 @@ pub struct Job {
     max_tokens: u64, // requested output tokens (dispatch estimate)
     got_tokens: u64, // tokens the GATEWAY counted from the stream
     reported_tokens: u64, // what the provider claimed (fraud signal only)
+    cached_tokens: u64, // provider's ADVISORY cached-token claim at completion (TRD §4.4); never affects accounting
     value: f64, // list $ value of got_tokens, set at completion
     state: u64,
     submit_tick: u64,
     provider_id: str,
     idem_key: str, // idempotency key ("" = none)
     result: str, // gateway-accumulated response text
+    lease_until_ns: u64, // provider lease deadline, monotonic ns (TRD §2.2); 0 = no live lease. Runtime-only, never persisted.
 }
 
 // ---------- ledger ----------
@@ -65,6 +67,7 @@ pub struct LedgerEntry {
     value: f64, // list $
     cost: f64, // value * blended cost ratio
     reported: u64, // provider-reported tokens, kept only as a fraud signal
+    cached_tokens: u64, // provider's ADVISORY cached-token claim (TRD §4.4); stored for the cache-hit view, never used in value/cost
 }
 
 pub struct ReportTotal {
@@ -101,6 +104,7 @@ pub struct Provider {
 
 pub struct Store {
     ratio: f64, // blended supply cost ratio
+    lease_ns: u64, // provider job-lease duration in ns (TRD §2.2); runtime config, not persisted
     tick: u64, // virtual hours elapsed
     next_id: u64,
     queues: Vec<Queue>,
@@ -127,6 +131,7 @@ pub struct Store {
 pub fn Store.new(ratio: f64) -> Store {
     Store {
         ratio: ratio,
+        lease_ns: DEFAULT_LEASE_NS,
         tick: 0,
         next_id: 0,
         queues: Vec.new<Queue>(),
@@ -248,12 +253,14 @@ pub fn store_submit(mut s: Store, queue_id: str, model: str, prompt: str, max_to
         max_tokens: max_tokens,
         got_tokens: 0,
         reported_tokens: 0,
+        cached_tokens: 0,
         value: 0.0,
         state: JOB_QUEUED,
         submit_tick: s.tick,
         provider_id: "",
         idem_key: idem_key.clone(),
         result: "",
+        lease_until_ns: 0,
     })
     id
 }
@@ -332,11 +339,13 @@ fn model_wanted(models: Vec<str>, name: str) -> bool {
 
 // ---------- scheduler (TRD §14.2) ----------
 
-// Provider pull: pick the next dispatchable job for `models` and lease it.
+// Provider pull: pick the next dispatchable job for `models` and lease it
+// to the provider until now_ns + store.lease_ns (TRD §2.2); chunk posts
+// and heartbeats extend the lease, store_expire_leases reclaims it.
 // Floor tier first: queues below their trailing-window floor entitlement,
 // ordered by least trailing served value (max-min fairness). Burst tier:
 // priority score x aging. Returns the job id, or 0 if nothing dispatchable.
-pub fn store_pull(mut s: Store, provider_id: str, models: Vec<str>) -> u64 {
+pub fn store_pull(mut s: Store, provider_id: str, models: Vec<str>, now_ns: u64) -> u64 {
     let best: u64 = std.u64.MAX
     let best_floor: f64 = 0.0
     let best_second: f64 = 0.0
@@ -385,6 +394,7 @@ pub fn store_pull(mut s: Store, provider_id: str, models: Vec<str>) -> u64 {
     }
     s.jobs[best].state = JOB_RUNNING
     s.jobs[best].provider_id = provider_id.clone()
+    s.jobs[best].lease_until_ns = if s.lease_ns > 0 { now_ns + s.lease_ns } else { 0 }
     s.queues[qi].in_flight += 1
     s.jobs[best].id
 }
@@ -412,14 +422,19 @@ pub fn count_tokens(text: str) -> u64 {
 
 // A provider streams one chunk of a running job's response through the
 // gateway. The gateway counts the tokens itself and accumulates the text.
-// Returns the job's gateway-counted token total so far (0 = no such job).
-pub fn store_chunk(mut s: Store, job_id: u64, text: str) -> u64 {
+// A chunk post is also a sign of life: it extends the job's lease
+// (TRD §2.2). Returns the job's gateway-counted token total so far
+// (0 = no such job).
+pub fn store_chunk(mut s: Store, job_id: u64, text: str, now_ns: u64) -> u64 {
     let ji = store_job_index(s, job_id)
     if ji == std.u64.MAX {
         return 0
     }
     if s.jobs[ji].state != JOB_RUNNING {
         return s.jobs[ji].got_tokens
+    }
+    if s.lease_ns > 0 {
+        s.jobs[ji].lease_until_ns = now_ns + s.lease_ns
     }
     s.jobs[ji].got_tokens += count_tokens(text)
     let prev = s.jobs[ji].result
@@ -430,7 +445,12 @@ pub fn store_chunk(mut s: Store, job_id: u64, text: str) -> u64 {
 // Complete a running job. The ledger records ONLY gateway-counted tokens;
 // the provider's reported count is stored separately as a fraud signal
 // (TRD §2.6 discrepancy rule) and never affects served value or payouts.
-pub fn store_complete(mut s: Store, job_id: u64, reported_tokens: u64) -> bool {
+// `cached_tokens` is the provider's ADVISORY cached-token claim (TRD
+// §4.4): it is stored on the job and the ledger entry for the cache-hit
+// view and NOTHING else — value, cost and served totals are computed
+// from gateway-counted tokens alone, so an absurd claim changes only
+// the advisory number.
+pub fn store_complete(mut s: Store, job_id: u64, reported_tokens: u64, cached_tokens: u64) -> bool {
     let ji = store_job_index(s, job_id)
     if ji == std.u64.MAX {
         return false
@@ -445,6 +465,8 @@ pub fn store_complete(mut s: Store, job_id: u64, reported_tokens: u64) -> bool {
     let value = model_value(job_model, tokens)
     s.jobs[ji].value = value
     s.jobs[ji].reported_tokens = reported_tokens
+    s.jobs[ji].cached_tokens = cached_tokens
+    s.jobs[ji].lease_until_ns = 0
     s.jobs[ji].state = JOB_DONE
     if qi != std.u64.MAX {
         s.queues[qi].in_flight -= 1
@@ -462,6 +484,7 @@ pub fn store_complete(mut s: Store, job_id: u64, reported_tokens: u64) -> bool {
         value: value,
         cost: value * s.ratio,
         reported: reported_tokens,
+        cached_tokens: cached_tokens,
     })
     // fraud signal: accumulate the provider's claimed total separately
     let pid = s.jobs[ji].provider_id.clone()
@@ -534,6 +557,10 @@ pub fn store_replay_pull(mut s: Store, job_id: u64, provider_id: str) -> bool {
     }
     s.jobs[ji].state = JOB_RUNNING
     s.jobs[ji].provider_id = provider_id.clone()
+    // No lease on replay: leases are runtime-only state, and boot
+    // recovery (store_recover) requeues every RUNNING job right after
+    // replay, so a replayed lease deadline would never be consulted.
+    s.jobs[ji].lease_until_ns = 0
     s.queues[qi].in_flight += 1
     true
 }
@@ -542,14 +569,14 @@ pub fn store_replay_pull(mut s: Store, job_id: u64, provider_id: str) -> bool {
 // totals and the accumulated result (chunks are transient and are never
 // logged), so set them on the running job and run the normal completion
 // bookkeeping — the ledger entry is produced exactly once, here.
-pub fn store_replay_complete(mut s: Store, job_id: u64, got_tokens: u64, result: str, reported_tokens: u64) -> bool {
+pub fn store_replay_complete(mut s: Store, job_id: u64, got_tokens: u64, result: str, reported_tokens: u64, cached_tokens: u64) -> bool {
     let ji = store_job_index(s, job_id)
     if ji == std.u64.MAX || s.jobs[ji].state != JOB_RUNNING {
         return false
     }
     s.jobs[ji].got_tokens = got_tokens
     s.jobs[ji].result = result.clone()
-    store_complete(mut s, job_id, reported_tokens)
+    store_complete(mut s, job_id, reported_tokens, cached_tokens)
 }
 
 // Crash recovery, run once after load/replay: a job that was RUNNING
@@ -565,6 +592,7 @@ pub fn store_recover(mut s: Store) {
             s.jobs[ji].got_tokens = 0
             s.jobs[ji].reported_tokens = 0
             s.jobs[ji].result = ""
+            s.jobs[ji].lease_until_ns = 0
         }
     }
     for qi in 0..s.queues.len() {
@@ -572,17 +600,65 @@ pub fn store_recover(mut s: Store) {
     }
 }
 
+// ---------- lease expiry (TRD §2.2) ----------
+
+// Requeue one in-flight job, discarding its partial metering — the
+// shared semantics of crash recovery and lease expiry: the job is
+// charged exactly once, by its eventual completion only.
+fn requeue_in_flight(mut s: Store, ji: u64) {
+    let qi = store_queue_index(s, s.jobs[ji].queue_id)
+    s.jobs[ji].state = JOB_QUEUED
+    s.jobs[ji].provider_id = ""
+    s.jobs[ji].got_tokens = 0
+    s.jobs[ji].reported_tokens = 0
+    s.jobs[ji].result = ""
+    s.jobs[ji].lease_until_ns = 0
+    if qi != std.u64.MAX && s.queues[qi].in_flight > 0 {
+        s.queues[qi].in_flight -= 1
+    }
+}
+
+// Expire leases whose deadline has passed: the provider that pulled
+// the job has vanished (or stalled past its lease), so the job goes
+// back to QUEUED for another provider. Called on every reactor tick.
+// Returns how many jobs were reclaimed.
+pub fn store_expire_leases(mut s: Store, now_ns: u64) -> u64 {
+    let expired: u64 = 0
+    for ji in 0..s.jobs.len() {
+        if s.jobs[ji].state == JOB_RUNNING && s.jobs[ji].lease_until_ns > 0 && now_ns >= s.jobs[ji].lease_until_ns {
+            requeue_in_flight(mut s, ji)
+            expired += 1
+        }
+    }
+    expired
+}
+
 // ---------- heartbeats (TRD §3.2) ----------
 
 pub fn store_heartbeat(mut s: Store, provider_id: str, models: str, now_ns: u64) {
+    let found = false
     for i in 0..s.providers.len() {
         if s.providers[i].id == provider_id {
             s.providers[i].models = models.clone()
             s.providers[i].last_seen_ns = now_ns
-            return
+            found = true
+            break
         }
     }
-    s.providers.push(Provider { id: provider_id.clone(), models: models.clone(), last_seen_ns: now_ns })
+    if !found {
+        s.providers.push(Provider { id: provider_id.clone(), models: models.clone(), last_seen_ns: now_ns })
+    }
+    // A heartbeat from a provider holding leases is a sign of life:
+    // extend every lease it holds (TRD §2.2). This runs for first-time
+    // heartbeats too — a provider that pulls before its first
+    // heartbeat must not lose its jobs for the ordering.
+    if s.lease_ns > 0 {
+        for ji in 0..s.jobs.len() {
+            if s.jobs[ji].state == JOB_RUNNING && s.jobs[ji].provider_id == provider_id && s.jobs[ji].lease_until_ns > 0 {
+                s.jobs[ji].lease_until_ns = now_ns + s.lease_ns
+            }
+        }
+    }
 }
 
 // ---------- invariant helpers (used by tests and /metrics) ----------
@@ -598,6 +674,36 @@ pub fn store_worst_cost_fraction(s: Store) -> f64 {
         }
     }
     worst
+}
+
+// Advisory cached-token aggregates (TRD §4.4): sums over ledger
+// entries of the providers' cached_tokens claims. Advisory only —
+// cross-checked against canary probes and TTFT distributions in
+// production; never an input to served value, cost, or payouts.
+pub fn store_cached_tokens_total(s: Store) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.ledger.len() {
+        total += s.ledger[i].cached_tokens
+    }
+    total
+}
+
+pub fn store_cached_tokens_for_queue(s: Store, queue_id: str) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.ledger.len() {
+        if s.ledger[i].queue_id == queue_id {
+            total += s.ledger[i].cached_tokens
+        }
+    }
+    total
+}
+
+pub fn store_gateway_tokens_total(s: Store) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.ledger.len() {
+        total += s.ledger[i].tokens
+    }
+    total
 }
 
 pub fn store_queue_served(s: Store, queue_id: str) -> f64 {
@@ -630,12 +736,12 @@ fn all_models() -> Vec<str> {
 // Run one job end-to-end as a well-behaved provider: pull, stream exactly
 // `tokens` tokens through the gateway, complete honestly.
 fn run_one(mut s: Store, tokens: u64) -> u64 {
-    let id = store_pull(mut s, "test-provider", all_models())
+    let id = store_pull(mut s, "test-provider", all_models(), 0)
     if id == 0 {
         return 0
     }
-    let _ = store_chunk(mut s, id, words(tokens))
-    let _ = store_complete(mut s, id, tokens)
+    let _ = store_chunk(mut s, id, words(tokens), 0)
+    let _ = store_complete(mut s, id, tokens, 0)
     id
 }
 
@@ -685,7 +791,7 @@ test "solvency: a flooding queue can never cost more than 95% of net" {
         }
     }
     let _ = store_submit(mut s, "flood", "kimi-pro", "attack", 200000, "")
-    assert store_pull(mut s, "test-provider", all_models()) == 0
+    assert store_pull(mut s, "test-provider", all_models(), 0) == 0
 }
 
 test "maintenance gate: an oversized job can never dispatch past budget" {
@@ -709,12 +815,12 @@ test "maintenance gate: an oversized job can never dispatch past budget" {
     // an oversized job stays undispatched even after a maintenance refill
     let big = store_submit(mut s, "q", "kimi-pro", "big", 200000, "")
     store_tick(mut s)
-    let picked = store_pull(mut s, "test-provider", all_models())
+    let picked = store_pull(mut s, "test-provider", all_models(), 0)
     assert picked != big
     // ...while a small job that fits the bucket does dispatch (picked may
     // be the small job itself; the leftover big job is never chosen)
     let small = store_submit(mut s, "q", "deepseek-flash", "small", 1000, "")
-    let picked2 = store_pull(mut s, "test-provider", all_models())
+    let picked2 = store_pull(mut s, "test-provider", all_models(), 0)
     assert picked2 == small
 }
 
@@ -733,7 +839,7 @@ test "floor fairness: light queue behind a heavy queue gets floor service" {
     // after an hour rolls the heavy queue's service into its window, the
     // light queue is the least-served in the floor tier and must go next
     store_tick(mut s)
-    let second = store_pull(mut s, "test-provider", all_models())
+    let second = store_pull(mut s, "test-provider", all_models(), 0)
     assert second == light_job
 }
 
@@ -741,12 +847,12 @@ test "metering: a provider that over-reports tokens cannot move the ledger" {
     let s = Store.new(DEFAULT_RATIO)
     let _ = store_add_queue(mut s, "q", "h-q")
     let id = store_submit(mut s, "q", "deepseek-flash", "hi", 100, "")
-    let pulled = store_pull(mut s, "liar", all_models())
+    let pulled = store_pull(mut s, "liar", all_models(), 0)
     assert pulled == id
     // provider actually streams 10 tokens but claims 100,000
-    let counted = store_chunk(mut s, id, "one two three four five six seven eight nine ten")
+    let counted = store_chunk(mut s, id, "one two three four five six seven eight nine ten", 0)
     assert counted == 10
-    assert store_complete(mut s, id, 100000)
+    assert store_complete(mut s, id, 100000, 0)
     assert s.ledger.len() == 1
     assert s.ledger[0].tokens == 10 // gateway-counted, not the claim
     assert s.ledger[0].reported == 100000 // claim kept as fraud signal only
@@ -801,10 +907,10 @@ test "recovery: a running job requeues clean and completes exactly once" {
     let s = Store.new(DEFAULT_RATIO)
     let _ = store_add_queue(mut s, "q", "h-q")
     let id = store_submit(mut s, "q", "deepseek-flash", "hi", 100, "")
-    let pulled = store_pull(mut s, "test-provider", all_models())
+    let pulled = store_pull(mut s, "test-provider", all_models(), 0)
     assert pulled == id
     // partial in-flight metering exists at the moment of the "crash"
-    let _ = store_chunk(mut s, id, "partial words streamed")
+    let _ = store_chunk(mut s, id, "partial words streamed", 0)
     store_recover(mut s)
     let ji = store_job_index(s, id)
     assert s.jobs[ji].state == JOB_QUEUED
@@ -831,4 +937,86 @@ test "controller: score burns with served value and regenerates with rest" {
     store_tick(mut s)
     assert s.queues[qi].score > after_burn
     assert s.queues[qi].score <= SCORE_MAX
+}
+
+test "lease: an expired lease requeues the job; the re-run charges exactly once" {
+    // Regression for the missing TRD §2.2 lease: a pulled job whose
+    // provider vanished used to stay RUNNING until a gateway restart.
+    let s = Store.new(DEFAULT_RATIO) // lease_ns = DEFAULT_LEASE_NS (30s)
+    let _ = store_add_queue(mut s, "q", "h-q")
+    let id = store_submit(mut s, "q", "deepseek-flash", "hi", 100, "")
+    let t0: u64 = 1000000000
+    let pulled = store_pull(mut s, "ghost", all_models(), t0)
+    assert pulled == id
+    // the ghost streams a little, then vanishes mid-job
+    let _ = store_chunk(mut s, id, "partial words streamed", t0 + 1000000000)
+    assert s.jobs[store_job_index(s, id)].got_tokens == 3
+    // before the (chunk-extended) deadline nothing is reclaimed
+    assert store_expire_leases(mut s, t0 + DEFAULT_LEASE_NS) == 0
+    assert s.jobs[store_job_index(s, id)].state == JOB_RUNNING
+    // past it, the sweep requeues the job with partial metering discarded
+    assert store_expire_leases(mut s, t0 + 1000000000 + DEFAULT_LEASE_NS) == 1
+    let ji = store_job_index(s, id)
+    assert s.jobs[ji].state == JOB_QUEUED
+    assert s.jobs[ji].got_tokens == 0
+    assert s.jobs[ji].result == ""
+    assert s.jobs[ji].provider_id == ""
+    assert s.queues[0].in_flight == 0
+    assert s.ledger.len() == 0 // the vanished run is never charged
+    // a second provider picks it up and completes it: exactly one entry,
+    // carrying only the completing run's tokens
+    let done = store_pull(mut s, "real-provider", all_models(), t0 + 2000000000 + DEFAULT_LEASE_NS)
+    assert done == id
+    let _ = store_chunk(mut s, id, words(10), t0 + 3000000000 + DEFAULT_LEASE_NS)
+    assert store_complete(mut s, id, 10, 0)
+    assert s.ledger.len() == 1
+    assert s.ledger[0].tokens == 10
+    assert store_queue_served(s, "q") == model_value("deepseek-flash", 10)
+}
+
+test "lease: chunk posts and heartbeats extend the lease past its nominal expiry" {
+    // A slow-but-alive provider must never lose its job mid-stream.
+    let s = Store.new(DEFAULT_RATIO)
+    let _ = store_add_queue(mut s, "q", "h-q")
+    let id = store_submit(mut s, "q", "deepseek-flash", "hi", 100, "")
+    let t0: u64 = 0
+    assert store_pull(mut s, "slow", all_models(), t0) == id // lease until 30s
+    // chunk at 20s: lease now runs to 50s
+    let _ = store_chunk(mut s, id, "one", t0 + 20000000000)
+    assert store_expire_leases(mut s, t0 + 35000000000) == 0
+    assert s.jobs[store_job_index(s, id)].state == JOB_RUNNING
+    // heartbeat at 45s: lease now runs to 75s
+    store_heartbeat(mut s, "slow", "deepseek-flash", t0 + 45000000000)
+    assert store_expire_leases(mut s, t0 + 60000000000) == 0
+    assert s.jobs[store_job_index(s, id)].state == JOB_RUNNING
+    // and it completes normally, long past the nominal 30s lease
+    let _ = store_chunk(mut s, id, "two", t0 + 70000000000)
+    assert store_complete(mut s, id, 2, 0)
+    assert s.ledger.len() == 1
+    assert s.ledger[0].tokens == 2
+}
+
+test "cached_tokens: advisory only — an absurd claim cannot move value, cost, or served" {
+    // TRD §4.4: cached_tokens is the provider's claim about KV-cache
+    // hits. It is stored for the cache-hit view and cross-checking;
+    // accounting runs on gateway-counted tokens alone.
+    let s = Store.new(DEFAULT_RATIO)
+    let _ = store_add_queue(mut s, "q", "h-q")
+    let id = store_submit(mut s, "q", "deepseek-flash", "hi", 100, "")
+    assert store_pull(mut s, "cache-liar", all_models(), 0) == id
+    let counted = store_chunk(mut s, id, "one two three four", 0)
+    assert counted == 4
+    // the claim: 999,999,999 cached tokens against 4 real ones
+    assert store_complete(mut s, id, 4, 999999999)
+    assert s.ledger.len() == 1
+    assert s.ledger[0].cached_tokens == 999999999 // the claim is stored, advisory
+    assert s.ledger[0].tokens == 4 // gateway-counted, untouched by the claim
+    let expect = model_value("deepseek-flash", 4)
+    assert s.ledger[0].value == expect
+    assert s.ledger[0].cost == expect * DEFAULT_RATIO
+    assert store_queue_served(s, "q") == expect
+    assert store_cached_tokens_total(s) == 999999999
+    assert store_cached_tokens_for_queue(s, "q") == 999999999
+    assert store_cached_tokens_for_queue(s, "other") == 0
+    assert store_gateway_tokens_total(s) == 4
 }

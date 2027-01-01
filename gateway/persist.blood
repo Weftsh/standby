@@ -122,7 +122,10 @@ pub fn ev_pull_body(job_id: u64, provider_id: str) -> str {
 }
 
 pub fn ev_complete_body(j: Job) -> str {
-    "complete\t${j.id}\t${j.got_tokens}\t${j.reported_tokens}\t${esc(j.result)}"
+    // cached_tokens rides as a trailing field: events written before
+    // it existed parse it as 0 (f_u64 default), so old logs replay
+    // identically.
+    "complete\t${j.id}\t${j.got_tokens}\t${j.reported_tokens}\t${esc(j.result)}\t${j.cached_tokens}"
 }
 
 pub fn ev_tick_body() -> str {
@@ -155,7 +158,7 @@ pub fn store_apply_event(mut s: Store, line: str) -> u64 {
     } else if kind == "pull" {
         let _ = store_replay_pull(mut s, f_u64(f, 2), f_str(f, 3))
     } else if kind == "complete" {
-        let _ = store_replay_complete(mut s, f_u64(f, 2), f_u64(f, 3), f_str(f, 5), f_u64(f, 4))
+        let _ = store_replay_complete(mut s, f_u64(f, 2), f_u64(f, 3), f_str(f, 5), f_u64(f, 4), f_u64(f, 6))
     } else if kind == "tick" {
         store_tick(mut s)
     } else if kind == "deposit" {
@@ -204,7 +207,7 @@ pub fn snapshot_text(s: Store, seq: u64) -> str {
     }
     for li in 0..s.ledger.len() {
         let e = s.ledger[li]
-        out.push_str("ledger\t${e.job_id}\t${esc(e.queue_id)}\t${esc(e.model)}\t${e.tokens}\t${e.value}\t${e.cost}\t${e.reported}\n")
+        out.push_str("ledger\t${e.job_id}\t${esc(e.queue_id)}\t${esc(e.model)}\t${e.tokens}\t${e.value}\t${e.cost}\t${e.reported}\t${e.cached_tokens}\n")
     }
     for ri in 0..s.reports.len() {
         out.push_str("report\t${esc(s.reports[ri].provider_id)}\t${s.reports[ri].reported}\n")
@@ -307,6 +310,8 @@ pub fn parse_snapshot(text: str) -> LoadedStore {
                 provider_id: f_str(f, 10),
                 idem_key: f_str(f, 11),
                 result: f_str(f, 13),
+                cached_tokens: 0, // the job row carries no advisory claim; the ledger line does
+                lease_until_ns: 0, // leases are runtime-only, never persisted
             })
         } else if kind == "ledger" {
             s.ledger.push(LedgerEntry {
@@ -317,6 +322,7 @@ pub fn parse_snapshot(text: str) -> LoadedStore {
                 value: f_f64(f, 5),
                 cost: f_f64(f, 6),
                 reported: f_u64(f, 7),
+                cached_tokens: f_u64(f, 8), // trailing field; older snapshots read 0
             })
         } else if kind == "report" {
             s.reports.push(ReportTotal { provider_id: f_str(f, 1), reported: f_u64(f, 2) })
@@ -477,10 +483,10 @@ fn sample_store() -> Store {
     let _ = store_add_queue(mut s, "beta", hash_api_key("sk-standby-beta"))
     let _ = store_revoke_queue(mut s, "beta")
     let j1 = store_submit(mut s, "alpha", "deepseek-flash", "hello\tworld\nwith escapes \\ ok", 100, "k1")
-    let pulled = store_pull(mut s, "prov-1", persist_test_models())
+    let pulled = store_pull(mut s, "prov-1", persist_test_models(), 0)
     assert pulled == j1
-    let _ = store_chunk(mut s, j1, "one two three")
-    assert store_complete(mut s, j1, 999999)
+    let _ = store_chunk(mut s, j1, "one two three", 0)
+    assert store_complete(mut s, j1, 999999, 0)
     let _ = store_submit(mut s, "alpha", "glm-5.3", "still queued", 50, "")
     store_tick(mut s)
     store_tick(mut s)
@@ -560,12 +566,12 @@ test "persistence: event replay reproduces live state" {
     let j1 = store_submit(mut live, "alpha", "deepseek-flash", "prompt one", 100, "k1")
     seq += 1
     lines.push("${seq}\t${ev_submit_body(live.jobs[store_job_index(live, j1)])}")
-    let pulled = store_pull(mut live, "prov-1", persist_test_models())
+    let pulled = store_pull(mut live, "prov-1", persist_test_models(), 0)
     assert pulled == j1
     seq += 1
     lines.push("${seq}\t${ev_pull_body(j1, "prov-1")}")
-    let _ = store_chunk(mut live, j1, "one two three")
-    assert store_complete(mut live, j1, 999999)
+    let _ = store_chunk(mut live, j1, "one two three", 0)
+    assert store_complete(mut live, j1, 999999, 0)
     seq += 1
     lines.push("${seq}\t${ev_complete_body(live.jobs[store_job_index(live, j1)])}")
     assert store_revoke_queue(mut live, "beta")
@@ -599,7 +605,7 @@ test "persistence: replay + recovery of an in-flight job never double-charges" {
     let lines = Vec.new<str>()
     let h = hash_api_key("sk-standby-alpha")
     lines.push("1\t${ev_queue_body("alpha", h, store_budget(DEFAULT_RATIO), store_maint_rate())}")
-    lines.push("2\t${ev_submit_body(Job { id: 1, queue_id: "alpha", model: "deepseek-flash", prompt: "hi", max_tokens: 100, got_tokens: 0, reported_tokens: 0, value: 0.0, state: JOB_QUEUED, submit_tick: 0, provider_id: "", idem_key: "", result: "" })}")
+    lines.push("2\t${ev_submit_body(Job { id: 1, queue_id: "alpha", model: "deepseek-flash", prompt: "hi", max_tokens: 100, got_tokens: 0, reported_tokens: 0, cached_tokens: 0, value: 0.0, state: JOB_QUEUED, submit_tick: 0, provider_id: "", idem_key: "", result: "", lease_until_ns: 0 })}")
     lines.push("3\t${ev_pull_body(1, "prov-1")}")
     let s = Store.new(DEFAULT_RATIO)
     for li in 0..lines.len() {
@@ -610,10 +616,10 @@ test "persistence: replay + recovery of an in-flight job never double-charges" {
     store_recover(mut s)
     assert s.jobs[store_job_index(s, 1)].state == JOB_QUEUED
     assert s.ledger.len() == 0
-    let pulled = store_pull(mut s, "prov-1", persist_test_models())
+    let pulled = store_pull(mut s, "prov-1", persist_test_models(), 0)
     assert pulled == 1
-    let _ = store_chunk(mut s, 1, "one two three four")
-    assert store_complete(mut s, 1, 4)
+    let _ = store_chunk(mut s, 1, "one two three four", 0)
+    assert store_complete(mut s, 1, 4, 0)
     assert s.ledger.len() == 1
     assert s.ledger[0].tokens == 4
 }
@@ -646,11 +652,11 @@ test "postgres: append + snapshot + reload reproduces state (standby_test)" {
                 persist_note(mut p, s, ev_queue_body("pgtest", hash_api_key("sk-standby-pgtest"), s.queues[qa].budget, s.queues[qa].maint_rate))
                 let j1 = store_submit(mut s, "pgtest", "deepseek-flash", "pg round trip", 100, "k1")
                 persist_note(mut p, s, ev_submit_body(s.jobs[store_job_index(s, j1)]))
-                let pulled = store_pull(mut s, "prov-1", persist_test_models())
+                let pulled = store_pull(mut s, "prov-1", persist_test_models(), 0)
                 assert pulled == j1
                 persist_note(mut p, s, ev_pull_body(j1, "prov-1"))
-                let _ = store_chunk(mut s, j1, "one two three")
-                assert store_complete(mut s, j1, 999999)
+                let _ = store_chunk(mut s, j1, "one two three", 0)
+                assert store_complete(mut s, j1, 999999, 0)
                 persist_note(mut p, s, ev_complete_body(s.jobs[store_job_index(s, j1)]))
                 store_tick(mut s)
                 persist_note(mut p, s, ev_tick_body())

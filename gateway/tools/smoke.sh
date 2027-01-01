@@ -126,6 +126,20 @@ start_server_wh() { # start_server, plus the Stripe webhook secret + outbox data
   [ -n "$ready" ] || fail "server (webhook variant) did not come up on $BASE"
 }
 
+start_server_fastlease() { # start_server, with a 3s provider job lease (phases 27-29)
+  STANDBY_PORT=$PORT STANDBY_HOLD_SECS=3 STANDBY_KEEPALIVE_SECS=1 \
+    STANDBY_TICK_SECS=3600 STANDBY_DATABASE_URL="$SMOKE_URL" \
+    STANDBY_ADMIN_TOKEN=smoke-admin-token STANDBY_LEASE_SECS=3 \
+    ./standby_gateway >>"$LOG" 2>&1 &
+  SERVER_PID=$!
+  local ready=""
+  for i in $(seq 1 50); do
+    if curl -s --max-time 2 "$BASE/health" >/dev/null 2>&1; then ready=1; break; fi
+    sleep 0.2
+  done
+  [ -n "$ready" ] || fail "server (fast-lease variant) did not come up on $BASE"
+}
+
 kill_server() { # hard kill: recovery must not depend on graceful shutdown
   /bin/kill -9 "$SERVER_PID" 2>/dev/null || kill -9 "$SERVER_PID" 2>/dev/null || true
   wait "$SERVER_PID" 2>/dev/null || true
@@ -493,5 +507,112 @@ assert_contains "$BODY" "/auth/github/start" "login page links the real GitHub r
 assert_contains "$BODY" "/auth/google/start" "login page links the real Google route"
 CODE=$(http_code --path-as-is "$BASE/portal/../gateway/main.blood")
 expect_code 404 "$CODE" "portal allowlist refuses path escapes"
+
+say "== 26. no-Idempotency-Key chat: fingerprint path serves, reattaches (fix 1) =="
+# Regression for the reactor crash: every smoke chat call above sent an
+# explicit Idempotency-Key, so the fingerprint fallback was never
+# exercised. A stock OpenAI client sends no key — these requests do not
+# either, and the server must stay alive and answer.
+python3 tools/stub_provider.py "$BASE" 1 >>"$LOG" 2>&1 &
+PROVIDER_PID=$!
+OUT=$(curl -s --max-time 30 -X POST "$BASE/v1/chat/completions" -H "$KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "deepseek-flash", "messages": [{"role": "user", "content": "no key needed"}], "stream": false}')
+say "$OUT"
+assert_contains "$OUT" '"completion_tokens": 7' "no-key non-streaming completion, gateway-metered"
+NOKEY_ID=$(echo "$OUT" | json_field "['id']")
+[ -n "$NOKEY_ID" ] || fail "no-key completion carried no chatcmpl id"
+wait "$PROVIDER_PID" || fail "stub provider run (no-key non-streaming)"
+OUT=$(curl -s "$BASE/health"); say "$OUT"
+assert_contains "$OUT" '"ok": true' "server survived the fingerprint path"
+OUT=$(curl -s -X POST "$BASE/v1/chat/completions" -H "$KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "deepseek-flash", "messages": [{"role": "user", "content": "no key needed"}], "stream": false}')
+say "$OUT"
+assert_contains "$OUT" "\"id\": \"$NOKEY_ID\"" "identical no-key request reattaches to the same job (fingerprint)"
+python3 tools/stub_provider.py "$BASE" 1 >>"$LOG" 2>&1 &
+PROVIDER_PID=$!
+OUT=$(curl -s -N --max-time 30 -X POST "$BASE/v1/chat/completions" -H "$KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "deepseek-flash", "messages": [{"role": "user", "content": "no key, streaming"}], "stream": true}')
+say "$OUT"
+assert_contains "$OUT" "data: [DONE]" "no-key streaming completion terminates"
+wait "$PROVIDER_PID" || fail "stub provider run (no-key streaming)"
+
+say "== 27. lease expiry: a vanished provider's job is reclaimed without a restart =="
+kill_server
+start_server_fastlease
+JOBL=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" \
+  -d '{"model": "deepseek-flash", "prompt": "lease me", "max_tokens": 64}' | json_field "['id']")
+GHOST=$(curl -s -X POST "$BASE/internal/pull" -H "Content-Type: application/json" \
+  -d '{"provider_id": "ghost", "models": ["deepseek-flash", "glm-5.3", "kimi-pro"]}' | json_field "['job_id']")
+[ "$GHOST" = "$JOBL" ] || fail "ghost pull leased job $GHOST, expected $JOBL"
+OUT=$(curl -s "$BASE/v1/jobs/$JOBL" -H "$KEY"); say "$OUT"
+assert_contains "$OUT" '"status": "running"' "job is running under the ghost's lease"
+LEDGER_BEFORE=$(curl -s "$BASE/internal/metrics" | json_field "['ledger_entries']")
+say "ghost provider vanishes; waiting out the 3s lease (+ sweep margin)"
+sleep 6
+OUT=$(curl -s "$BASE/v1/jobs/$JOBL" -H "$KEY"); say "$OUT"
+assert_contains "$OUT" '"status": "queued"' "lease expiry requeued the job (no restart)"
+OUT=$(python3 tools/stub_provider.py "$BASE" 1) || fail "stub provider run (lease reclaim)"
+say "$OUT"
+OUT=$(curl -s "$BASE/v1/jobs/$JOBL" -H "$KEY"); say "$OUT"
+assert_contains "$OUT" '"status": "completed"' "reclaimed job completes under a second provider"
+assert_contains "$OUT" '"gateway_tokens": 7' "reclaimed job metered on the completing run only"
+OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
+assert_contains "$OUT" "\"ledger_entries\": $((LEDGER_BEFORE + 1))" "exactly one ledger entry for the reclaimed job"
+
+say "== 28. lease extension: a slow-but-alive provider keeps its job past the nominal lease =="
+JOBX=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" \
+  -d '{"model": "deepseek-flash", "prompt": "slow job", "max_tokens": 64}' | json_field "['id']")
+SLOW=$(curl -s -X POST "$BASE/internal/pull" -H "Content-Type: application/json" \
+  -d '{"provider_id": "slowpoke", "models": ["deepseek-flash", "glm-5.3", "kimi-pro"]}' | json_field "['job_id']")
+[ "$SLOW" = "$JOBX" ] || fail "slowpoke pull leased job $SLOW, expected $JOBX"
+OUT=$(curl -s -X POST "$BASE/internal/jobs/$JOBX/chunk" -H "Content-Type: application/json" -d '{"text": "The queue "}')
+say "$OUT"
+assert_contains "$OUT" '"counted_total": 2' "slow provider chunk 1"
+sleep 2
+OUT=$(curl -s -X POST "$BASE/internal/jobs/$JOBX/chunk" -H "Content-Type: application/json" -d '{"text": "wait is over: "}')
+say "$OUT"
+assert_contains "$OUT" '"counted_total": 5' "slow provider chunk 2 (lease extended)"
+sleep 2
+OUT=$(curl -s "$BASE/v1/jobs/$JOBX" -H "$KEY"); say "$OUT"
+assert_contains "$OUT" '"status": "running"' "job still running past the nominal 3s lease (chunks extended it)"
+OUT=$(curl -s -X POST "$BASE/internal/jobs/$JOBX/chunk" -H "Content-Type: application/json" -d '{"text": "generation complete."}')
+assert_contains "$OUT" '"counted_total": 7' "slow provider chunk 3"
+OUT=$(curl -s -X POST "$BASE/internal/jobs/$JOBX/complete" -H "Content-Type: application/json" -d '{"reported_tokens": 7}')
+say "$OUT"
+assert_contains "$OUT" '"ok": true' "slow provider completes normally"
+assert_contains "$OUT" '"gateway_tokens": 7' "slow provider job metered in full"
+
+say "== 29. advisory cached_tokens: metrics show the claim, accounting ignores it =="
+SERVED_BEFORE=$(curl -s "$BASE/v1/queue/status" -H "$KEY" | json_field "['served_cents']")
+JOBC=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" \
+  -d '{"model": "deepseek-flash", "prompt": "cache honest", "max_tokens": 64}' | json_field "['id']")
+PULLED=$(curl -s -X POST "$BASE/internal/pull" -H "Content-Type: application/json" \
+  -d '{"provider_id": "cache-honest", "models": ["deepseek-flash", "glm-5.3", "kimi-pro"]}' | json_field "['job_id']")
+[ "$PULLED" = "$JOBC" ] || fail "cache-honest pull leased job $PULLED, expected $JOBC"
+OUT=$(curl -s -X POST "$BASE/internal/jobs/$JOBC/chunk" -H "Content-Type: application/json" -d '{"text": "alpha beta gamma"}')
+assert_contains "$OUT" '"counted_total": 3' "honest cache job chunk"
+OUT=$(curl -s -X POST "$BASE/internal/jobs/$JOBC/complete" -H "Content-Type: application/json" -d '{"reported_tokens": 3, "cached_tokens": 1234}')
+say "$OUT"
+assert_contains "$OUT" '"gateway_tokens": 3' "honest cache job completes on gateway count"
+OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
+assert_contains "$OUT" '"cached_tokens_total": 1234' "metrics expose the advisory cached total"
+assert_contains "$OUT" '"smoke": 1234' "metrics expose the advisory cached total per queue"
+JOBD=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" \
+  -d '{"model": "deepseek-flash", "prompt": "cache liar", "max_tokens": 64}' | json_field "['id']")
+PULLED=$(curl -s -X POST "$BASE/internal/pull" -H "Content-Type: application/json" \
+  -d '{"provider_id": "cache-liar", "models": ["deepseek-flash", "glm-5.3", "kimi-pro"]}' | json_field "['job_id']")
+[ "$PULLED" = "$JOBD" ] || fail "cache-liar pull leased job $PULLED, expected $JOBD"
+OUT=$(curl -s -X POST "$BASE/internal/jobs/$JOBD/chunk" -H "Content-Type: application/json" -d '{"text": "delta epsilon"}')
+assert_contains "$OUT" '"counted_total": 2' "liar cache job chunk"
+OUT=$(curl -s -X POST "$BASE/internal/jobs/$JOBD/complete" -H "Content-Type: application/json" -d '{"reported_tokens": 999999, "cached_tokens": 999999999}')
+say "$OUT"
+assert_contains "$OUT" '"gateway_tokens": 2' "absurd cached claim does not change gateway metering"
+OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
+assert_contains "$OUT" '"cached_tokens_total": 1000001233' "advisory total is the sum of claims, nothing more"
+SERVED_AFTER=$(curl -s "$BASE/v1/queue/status" -H "$KEY" | json_field "['served_cents']")
+[ "$SERVED_AFTER" = "$SERVED_BEFORE" ] || fail "served_cents moved under cached claims: $SERVED_BEFORE -> $SERVED_AFTER (both jobs are sub-cent at gateway value; the exact f64 invariant is pinned by the unit test)"
 
 say "== smoke done: ALL ASSERTIONS PASSED =="
