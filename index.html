@@ -235,11 +235,10 @@
       .includes li strong { color: var(--ink); }
       .price-card .btn { width: 100%; margin-top: 24px; }
       .deposit-note {
-        display: none; margin-top: 16px; text-align: left;
+        display: block; margin-top: 16px; text-align: left;
         border: 1.5px dashed var(--signal-ink); background: var(--signal-wash);
         border-radius: 10px; padding: 12px 16px; font-size: 14px; color: var(--ink-soft);
       }
-      .deposit-note.show { display: block; }
       .deposit-note strong { color: var(--signal-ink); }
       .price-under { text-align: center; color: var(--ink-soft); font-size: 15px; margin: 24px auto 0; max-width: 36em; }
       .price-under + .price-under { margin-top: 8px; color: var(--ink-faint); font-size: 14px; }
@@ -279,7 +278,7 @@
           <a class="link" href="#how">How it works</a>
           <a class="link keep" href="#pricing">Pricing</a>
           <a class="link" href="#faq">FAQ</a>
-          <button class="btn btn-signal btn-small" type="button" data-deposit>Reserve a queue</button>
+          <a class="btn btn-signal btn-small" href="https://buy.stripe.com/4gM6oI99GgSZ6WXdxEa7C00">Reserve a queue</a>
         </nav>
       </div>
     </header>
@@ -292,7 +291,7 @@
           During busy times, heavy queues may notice slower speeds than other customers. That's not our fine print. <strong>That's the product.</strong> Unlimited background inference for your coding agents, run on idle GPUs.
         </p>
         <div class="hero-ctas">
-          <button class="btn btn-signal" type="button" data-deposit>Reserve a founding queue — $50 deposit</button>
+          <a class="btn btn-signal" href="https://buy.stripe.com/4gM6oI99GgSZ6WXdxEa7C00">Reserve a founding queue — $50 deposit</a>
           <a class="see" href="#how">See how it works ↓</a>
         </div>
 
@@ -373,11 +372,10 @@
             <li><strong>All open writer models</strong> — DeepSeek, GLM, Kimi, Qwen</li>
             <li><strong>Unlimited portal logins</strong> — your whole team can watch the queue</li>
           </ul>
-          <button class="btn btn-signal" type="button" data-deposit>Reserve a founding queue — $50 refundable deposit</button>
-          <div class="deposit-note" role="status">
-            <strong>Preview only — no payment is taken here.</strong> Checkout opens with the founding
-            cohort. This page collects no card details and charges nothing; the deposit terms above
-            ($50, applied to month one, refundable any time before launch) are the terms that will apply.
+          <a class="btn btn-signal" href="https://buy.stripe.com/4gM6oI99GgSZ6WXdxEa7C00">Reserve a founding queue — $50 refundable deposit</a>
+          <div class="deposit-note">
+            <strong>Secure checkout by Stripe</strong> — this page never sees your card. $50, applied to
+            month one, refundable any time before launch; if we don't launch, it's refunded automatically.
           </div>
         </div>
         <p class="price-under">Running a factory? Add queue packs of 5 / 10 / 25 lanes — one admin, one invoice.</p>
@@ -409,8 +407,8 @@
           <i></i><span></span><span></span><span></span><span class="on"></span><i></i>
         </div>
         <h2>Let standby capacity do the typing.</h2>
-        <button class="btn btn-signal" type="button" data-deposit>Reserve a founding queue — $50</button>
-        <p class="fine">REFUNDABLE ANY TIME BEFORE LAUNCH · NO PAYMENT TAKEN ON THIS PREVIEW</p>
+        <a class="btn btn-signal" href="https://buy.stripe.com/4gM6oI99GgSZ6WXdxEa7C00">Reserve a founding queue — $50</a>
+        <p class="fine">REFUNDABLE ANY TIME BEFORE LAUNCH · SECURE CHECKOUT BY STRIPE</p>
       </div>
     </main>
 
@@ -420,21 +418,5 @@
       </div>
     </footer>
 
-    <script>
-      (function () {
-        "use strict";
-        var depositBtns = document.querySelectorAll("[data-deposit]");
-        var note = document.querySelector(".deposit-note");
-        for (var k = 0; k < depositBtns.length; k++) {
-          depositBtns[k].addEventListener("click", function () {
-            var target = document.getElementById("pricing");
-            if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
-            if (note) {
-              setTimeout(function () { note.classList.add("show"); }, 350);
-            }
-          });
-        }
-      })();
-    </script>
   </body>
 </html>
