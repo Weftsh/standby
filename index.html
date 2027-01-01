@@ -115,8 +115,10 @@
       .rainbow-horizon {
         position: relative; max-width: 680px; height: 104px;
         margin: 48px auto 4px; overflow: hidden;
-        -webkit-mask-image: linear-gradient(90deg, transparent, #000 10%, #000 90%, transparent);
-        mask-image: linear-gradient(90deg, transparent, #000 10%, #000 90%, transparent);
+        -webkit-mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent), linear-gradient(to bottom, #000 62%, transparent 98%);
+        -webkit-mask-composite: source-in;
+        mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent), linear-gradient(to bottom, #000 62%, transparent 98%);
+        mask-composite: intersect;
       }
       .rainbow-horizon::before {
         content: ""; position: absolute; inset: 0;
@@ -127,6 +129,8 @@
         width: 135%; height: 230px; border-radius: 50%;
         background: linear-gradient(90deg, #ec935e 0%, #f77bcb 32%, #b070e0 55%, #8090ff 78%, #8fe3ff 100%);
         box-shadow: 0 -2px 26px rgba(247, 123, 203, .45), 0 -12px 64px rgba(160, 112, 208, .35);
+        -webkit-mask-image: radial-gradient(ellipse 66% 86% at 50% 50%, #000 58%, transparent 74%);
+        mask-image: radial-gradient(ellipse 66% 86% at 50% 50%, #000 58%, transparent 74%);
       }
       .rainbow-horizon::after {
         content: ""; position: absolute; inset: 0; opacity: .55;
