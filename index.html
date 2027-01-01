@@ -263,11 +263,20 @@
       .final h2 { font-size: clamp(28px, 4.4vw, 40px); letter-spacing: -.015em; line-height: 1.2; margin: 0 auto 32px; max-width: 18em; }
       .final .fine { font-family: "IBM Plex Mono", monospace; font-size: 12px; color: var(--ink-faint); margin: 16px 0 0; }
 
-      footer { padding: 64px 0 32px; }
-      footer .wrap { text-align: center; font-size: 13px; color: var(--ink-faint); }
-      footer p { margin: 0; }
-      footer .f-weft { margin: 8px 0 0; }
-      footer .f-brand { font-family: "IBM Plex Mono", monospace; font-weight: 600; letter-spacing: .12em; color: var(--ink-soft); }
+      footer { position: relative; padding: 88px 0 40px; overflow: hidden; }
+      footer::before { content: ""; position: absolute; inset: 0 0 auto; height: 176px;
+        background: repeating-linear-gradient(to bottom, transparent 0 24px, rgba(160, 112, 208, .13) 24px, rgba(160, 112, 208, .13) 26px);
+        -webkit-mask-image: linear-gradient(to bottom, #000, transparent); mask-image: linear-gradient(to bottom, #000, transparent); }
+      .foot-grid { position: relative; display: flex; justify-content: space-between; gap: 40px; flex-wrap: wrap; }
+      footer .f-brand { display: flex; align-items: center; gap: 10px; font-family: "IBM Plex Mono", monospace; font-weight: 600; letter-spacing: .12em; color: var(--ink); font-size: 15px; margin: 0; }
+      footer .f-tag { margin: 12px 0 0; font-size: 14px; line-height: 1.55; color: var(--ink-soft); max-width: 300px; }
+      .foot-cols { display: flex; gap: 64px; }
+      .foot-col h4 { font-family: "IBM Plex Mono", monospace; font-size: 11px; font-weight: 600; letter-spacing: .14em; text-transform: uppercase; color: var(--ink-faint); margin: 2px 0 12px; }
+      .foot-col a { display: block; font-size: 14px; color: var(--ink-soft); text-decoration: none; margin: 0 0 8px; }
+      .foot-col a:hover { color: var(--signal-ink); }
+      .foot-base { position: relative; display: flex; justify-content: space-between; gap: 8px 24px; flex-wrap: wrap; margin-top: 56px; padding-top: 20px; border-top: 1px solid var(--rule); font-size: 12px; color: var(--ink-faint); }
+      .foot-base p { margin: 0; }
+      @media (max-width: 640px) { .foot-cols { gap: 40px; } }
     </style>
   </head>
   <body>
@@ -415,8 +424,29 @@
 
     <footer>
       <div class="wrap">
-        <p><span class="f-brand">STANDBY</span> — standby compute, by the queue. Pre-launch · founding cohort open.</p>
-        <p class="f-weft">Standby is a <a href="https://weft.sh">Weft</a> project — Vercel simplicity, on your own servers.</p>
+        <div class="foot-grid">
+          <div class="foot-line">
+            <p class="f-brand"><span class="lamp" aria-hidden="true"></span>STANDBY</p>
+            <p class="f-tag">Standby compute, by the queue. Unlimited background inference for your coding agents.</p>
+          </div>
+          <nav class="foot-cols" aria-label="Footer">
+            <div class="foot-col">
+              <h4>Product</h4>
+              <a href="#how">How it works</a>
+              <a href="#pricing">Pricing</a>
+              <a href="#faq">FAQ</a>
+            </div>
+            <div class="foot-col">
+              <h4>Family</h4>
+              <a href="https://weft.sh">Weft</a>
+              <a href="https://github.com/Weftsh/standby">Source on GitHub</a>
+            </div>
+          </nav>
+        </div>
+        <div class="foot-base">
+          <p>Pre-launch · founding cohort open</p>
+          <p>A <a href="https://weft.sh">Weft</a> project — Vercel simplicity, on your own servers.</p>
+        </div>
       </div>
     </footer>
 
