@@ -564,3 +564,60 @@ test "persistence: replay + recovery of an in-flight job never double-charges" {
     assert s.ledger.len() == 1
     assert s.ledger[0].tokens == 4
 }
+
+test "postgres: append + snapshot + reload reproduces state (standby_test)" {
+    // Integration test for the Postgres layer itself. check.sh creates
+    // a FRESH standby_test database and sets STANDBY_TEST_DATABASE_URL
+    // (+ STANDBY_REQUIRE_DB=1) before `blood test`, so under check.sh
+    // this test must connect and must pass. Run standalone without the
+    // env var it skips quietly — the smoke test still proves the DB
+    // path end to end, so the skip cannot mask a broken store.
+    provide { Libpq } {
+        provide { std.sys.Host } {
+            let url = std.sys.Env.var("STANDBY_TEST_DATABASE_URL") ?? ""
+            let required = (std.sys.Env.var("STANDBY_REQUIRE_DB") ?? "") == "1"
+            if url.len() == 0 {
+                assert !required
+            } else {
+                let pg = pg_connect(url)
+                assert pg.ok
+                // fresh schema, empty tables (check.sh guarantees a
+                // fresh database; drop anyway for standalone reruns)
+                assert pg_exec(pg.conn, "DROP TABLE IF EXISTS standby_events; DROP TABLE IF EXISTS standby_snapshots")
+                assert pg_exec(pg.conn, SCHEMA_SQL)
+                // drive the store through the real persist path with
+                // a tiny snapshot cadence so snapshots trigger
+                let s = Store.new(DEFAULT_RATIO)
+                let p = Persist.new(pg, 0, 3)
+                let qa = store_add_queue(mut s, "pgtest", hash_api_key("sk-standby-pgtest"))
+                persist_note(mut p, s, ev_queue_body("pgtest", hash_api_key("sk-standby-pgtest"), s.queues[qa].budget, s.queues[qa].maint_rate))
+                let j1 = store_submit(mut s, "pgtest", "deepseek-flash", "pg round trip", 100, "k1")
+                persist_note(mut p, s, ev_submit_body(s.jobs[store_job_index(s, j1)]))
+                let pulled = store_pull(mut s, "prov-1", persist_test_models())
+                assert pulled == j1
+                persist_note(mut p, s, ev_pull_body(j1, "prov-1"))
+                let _ = store_chunk(mut s, j1, "one two three")
+                assert store_complete(mut s, j1, 999999)
+                persist_note(mut p, s, ev_complete_body(s.jobs[store_job_index(s, j1)]))
+                store_tick(mut s)
+                persist_note(mut p, s, ev_tick_body())
+                // at least one snapshot must exist by now (5 events, cadence 3)
+                let snaps = pg_query(p.pg.conn, "SELECT seq, state FROM standby_snapshots ORDER BY seq DESC LIMIT 1")
+                assert snaps.ok && snaps.cells.len() >= 2
+                // reload from the database and compare with live state
+                let loaded = persist_load(url, DEFAULT_RATIO)
+                assert loaded.db_ok
+                assert loaded.found
+                assert loaded.seq == p.seq
+                let r = loaded.store
+                assert r.ledger.len() == 1
+                assert r.ledger[0].tokens == 3
+                assert r.ledger[0].reported == 999999
+                assert store_queue_served(r, "pgtest") == store_queue_served(s, "pgtest")
+                assert r.jobs[store_job_index(r, j1)].state == JOB_DONE
+                assert r.tick == s.tick
+                assert store_queue_by_key(r, hash_api_key("sk-standby-pgtest")) == store_queue_index(r, "pgtest")
+            }
+        }
+    }
+}
