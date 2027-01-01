@@ -15,6 +15,8 @@ pub struct Queue {
     id: str,
     key_hash: str, // hex BLAKE2b-512 of the API key; the key itself is never stored
     revoked: bool, // a revoked key no longer resolves to this queue
+    tier: u64, // price tier (TIER_STANDARD / TIER_FOUNDING, config.blood)
+    net: f64, // net revenue per month for this queue's tier, after Stripe
     score: f64, // priority score 0..100 (TRD §2.4)
     served: f64, // list $ served this month, gateway-metered only
     budget: f64, // B, the solvent served-value budget (TRD §2.5)
@@ -43,17 +45,29 @@ pub struct Job {
     id: u64,
     queue_id: str,
     model: str,
+    // ZERO DATA RETENTION (TRD §6, PRD-conformance gap 13.1): `prompt`
+    // and `result` are MEMORY-ONLY. They are never written to the
+    // event log or snapshots — the durable record carries counts and
+    // hashes only. `prompt` lives until the job completes or fails;
+    // `result` lives until completion + the result TTL (reattach
+    // window), then store_prune_content drops it. A process restart
+    // therefore loses content BY DESIGN: store_recover FAILS any job
+    // that was not DONE, because its prompt no longer exists anywhere.
     prompt: str,
+    prompt_hash: str, // BLAKE2b-512 of the serialized prompt (dedupe/audit; persisted)
+    prompt_tokens: u64, // gateway-counted input tokens at submission (TRD §4.4; persisted)
     max_tokens: u64, // requested output tokens (dispatch estimate)
-    got_tokens: u64, // tokens the GATEWAY counted from the stream
+    got_tokens: u64, // completion tokens the GATEWAY counted from the stream
     reported_tokens: u64, // what the provider claimed (fraud signal only)
-    cached_tokens: u64, // provider's ADVISORY cached-token claim at completion (TRD §4.4); never affects accounting
-    value: f64, // list $ value of got_tokens, set at completion
+    cached_tokens: u64, // EFFECTIVE cached input tokens at completion: the provider's advisory claim CAPPED at prompt_tokens (TRD §4.4)
+    value: f64, // list $ weighted value (input + cached + output), set at completion
     state: u64,
     submit_tick: u64,
     provider_id: str,
     idem_key: str, // idempotency key ("" = none)
-    result: str, // gateway-accumulated response text
+    result: str, // gateway-accumulated response text (memory-only, see above)
+    result_dropped: bool, // result text is gone (TTL pruned, or restored from a counts-only record)
+    done_ns: u64, // monotonic ns at completion; 0 = not completed in this process. Runtime-only.
     lease_until_ns: u64, // provider lease deadline, monotonic ns (TRD §2.2); 0 = no live lease. Runtime-only, never persisted.
 }
 
@@ -63,11 +77,12 @@ pub struct LedgerEntry {
     job_id: u64,
     queue_id: str,
     model: str,
-    tokens: u64, // gateway-counted, never provider-reported
-    value: f64, // list $
+    tokens: u64, // gateway-counted COMPLETION tokens, never provider-reported
+    prompt_tokens: u64, // gateway-counted INPUT tokens (metered at submission, TRD §4.4)
+    value: f64, // list $ weighted value of (prompt - cached) + completion + 0.1 * cached tokens
     cost: f64, // value * blended cost ratio
     reported: u64, // provider-reported tokens, kept only as a fraud signal
-    cached_tokens: u64, // provider's ADVISORY cached-token claim (TRD §4.4); stored for the cache-hit view, never used in value/cost
+    cached_tokens: u64, // EFFECTIVE cached input tokens: advisory claim capped at prompt_tokens (TRD §4.4); the value above already prices them at 0.1x
 }
 
 pub struct ReportTotal {
@@ -90,6 +105,8 @@ pub struct Deposit {
     currency: str,
     ref_tag: str, // client_reference_id (ad angle tag), "" if absent
     answers: str, // raw JSON of the session's custom_fields, "" if none
+    payment_intent: str, // the session's payment_intent (pi_...): how a later charge.refunded finds this deposit
+    refunded: bool, // a charge.refunded for this deposit landed: queue key revoked, deposit closed
 }
 
 // ---------- providers ----------
@@ -105,6 +122,7 @@ pub struct Provider {
 pub struct Store {
     ratio: f64, // blended supply cost ratio
     lease_ns: u64, // provider job-lease duration in ns (TRD §2.2); runtime config, not persisted
+    result_ttl_ns: u64, // how long a completed job's result text is kept for reattach (TRD §6); runtime config, not persisted
     tick: u64, // virtual hours elapsed
     next_id: u64,
     queues: Vec<Queue>,
@@ -132,6 +150,7 @@ pub fn Store.new(ratio: f64) -> Store {
     Store {
         ratio: ratio,
         lease_ns: DEFAULT_LEASE_NS,
+        result_ttl_ns: DEFAULT_RESULT_TTL_NS,
         tick: 0,
         next_id: 0,
         queues: Vec.new<Queue>(),
@@ -151,29 +170,51 @@ pub fn Store.new(ratio: f64) -> Store {
     }
 }
 
+// The solvent budget for a tier: B = safety factor x tier net / ratio
+// (TRD §2.5). At ratio 0.55: standard ~= $352.65, founding ~= $282.04.
+pub fn store_budget_tier(tier: u64, ratio: f64) -> f64 {
+    SAFETY_FACTOR * tier_net(tier) / ratio
+}
+
+// Maintenance tranche refill for a tier, $ of list value per hour:
+// sized so maintenance x 720h x worst-case ratio <= 15% of the TIER's
+// net revenue (TRD §2.5 amendment, tranche 2).
+pub fn store_maint_rate_tier(tier: u64) -> f64 {
+    (MAINT_FRACTION * tier_net(tier) / MAINT_WORST_RATIO) / MONTH_HOURS
+}
+
+// Standard-tier shorthands (the pre-tier call sites and tests).
 pub fn store_budget(ratio: f64) -> f64 {
-    SAFETY_FACTOR * NET_PER_QUEUE / ratio
+    store_budget_tier(TIER_STANDARD, ratio)
 }
 
 pub fn store_maint_rate() -> f64 {
-    (MAINT_FRACTION * NET_PER_QUEUE / MAINT_WORST_RATIO) / MONTH_HOURS
+    store_maint_rate_tier(TIER_STANDARD)
 }
 
 pub fn store_add_queue(mut s: Store, id: str, key_hash: str) -> u64 {
-    store_add_queue_full(mut s, id, key_hash, store_budget(s.ratio), store_maint_rate())
+    store_add_queue_tier(mut s, id, key_hash, TIER_STANDARD)
 }
 
-// Create a queue with explicit budget/maintenance parameters. Event
-// replay and snapshot loading use this so a restored queue's numbers
-// are bit-identical to the live ones, independent of the ratio the
-// process happened to boot with.
-pub fn store_add_queue_full(mut s: Store, id: str, key_hash: str, budget: f64, maint_rate: f64) -> u64 {
+// Create a queue on a price tier: budget and maintenance derive from
+// the TIER's net revenue at the store's current ratio.
+pub fn store_add_queue_tier(mut s: Store, id: str, key_hash: str, tier: u64) -> u64 {
+    store_add_queue_full(mut s, id, key_hash, store_budget_tier(tier, s.ratio), store_maint_rate_tier(tier), tier, tier_net(tier))
+}
+
+// Create a queue with explicit budget/maintenance/tier parameters.
+// Event replay and snapshot loading use this so a restored queue's
+// numbers are bit-identical to the live ones, independent of the
+// ratio the process happened to boot with.
+pub fn store_add_queue_full(mut s: Store, id: str, key_hash: str, budget: f64, maint_rate: f64, tier: u64, net: f64) -> u64 {
     let idx = s.queues.len()
     let rate = maint_rate
     s.queues.push(Queue {
         id: id.clone(),
         key_hash: key_hash.clone(),
         revoked: false,
+        tier: tier,
+        net: net,
         score: SCORE_MAX,
         served: 0.0,
         budget: budget,
@@ -235,11 +276,35 @@ pub fn store_job_index(s: Store, job_id: u64) -> u64 {
 // Submit a job. A non-empty idem_key reattaches to the existing job for
 // (queue, key) instead of creating a duplicate — this is what makes the
 // §2.7 bounded-hold + retry cycle land on the same server-side job.
+// A FAILED job does NOT hold its key: failure is terminal (e.g. the
+// job's content was lost in a restart, TRD §6), and a client retrying
+// with the same key after a failure is asking for a fresh attempt.
+//
+// The gateway meters the input HERE (TRD §4.4): prompt_tokens is
+// counted with the gateway's own tokenizer at submission, and the
+// content hash is taken — those two, never the content, are what the
+// durable record keeps.
 pub fn store_submit(mut s: Store, queue_id: str, model: str, prompt: str, max_tokens: u64, idem_key: str) -> u64 {
+    store_submit_hashed(mut s, queue_id, model, prompt, max_tokens, idem_key, content_hash(prompt), count_tokens(prompt))
+}
+
+// store_submit with the content hash and input count already taken.
+// Event replay uses this: the submit event carries hash + counts only
+// (zero data retention), so a restored job has NO prompt — it exists
+// for the record and for store_recover to fail honestly, never to be
+// served by this process.
+pub fn store_submit_hashed(mut s: Store, queue_id: str, model: str, prompt: str, max_tokens: u64, idem_key: str, prompt_hash: str, prompt_tokens: u64) -> u64 {
     if idem_key.len() > 0 {
         for i in 0..s.jobs.len() {
-            if s.jobs[i].queue_id == queue_id && s.jobs[i].idem_key == idem_key {
-                return s.jobs[i].id
+            // Dedupe matches only a job that can still serve a
+            // reattach: not FAILED, and not DONE with its result
+            // already pruned (retention) — reattaching to a pruned
+            // job would 410 forever, so a resubmission with the same
+            // key must mint a fresh job instead.
+            let j = s.jobs[i]
+            let servable = j.state != JOB_FAILED && !(j.state == JOB_DONE && j.result_dropped)
+            if j.queue_id == queue_id && j.idem_key == idem_key && servable {
+                return j.id
             }
         }
     }
@@ -250,6 +315,8 @@ pub fn store_submit(mut s: Store, queue_id: str, model: str, prompt: str, max_to
         queue_id: queue_id.clone(),
         model: model.clone(),
         prompt: prompt.clone(),
+        prompt_hash: prompt_hash.clone(),
+        prompt_tokens: prompt_tokens,
         max_tokens: max_tokens,
         got_tokens: 0,
         reported_tokens: 0,
@@ -260,6 +327,8 @@ pub fn store_submit(mut s: Store, queue_id: str, model: str, prompt: str, max_to
         provider_id: "",
         idem_key: idem_key.clone(),
         result: "",
+        result_dropped: false,
+        done_ns: 0,
         lease_until_ns: 0,
     })
     id
@@ -315,7 +384,10 @@ pub fn store_tranche(s: Store, qi: u64, j: Job) -> u64 {
     if s.queues[qi].in_flight >= CONCURRENCY_CAP {
         return 2
     }
-    let est = model_value(j.model, j.max_tokens)
+    // Dispatch estimate: input tokens (already metered, all uncached —
+    // cache hits are unknowable before serving, so the gate stays
+    // conservative) plus the requested output cap.
+    let est = model_value(j.model, j.prompt_tokens + j.max_tokens)
     if s.queues[qi].served + est <= s.queues[qi].budget {
         return 0
     }
@@ -390,7 +462,7 @@ pub fn store_pull(mut s: Store, provider_id: str, models: Vec<str>, now_ns: u64)
     let qi = store_queue_index(s, s.jobs[best].queue_id)
     let tranche = store_tranche(s, qi, s.jobs[best])
     if tranche == 1 {
-        s.queues[qi].maint_bucket -= model_value(s.jobs[best].model, s.jobs[best].max_tokens)
+        s.queues[qi].maint_bucket -= model_value(s.jobs[best].model, s.jobs[best].prompt_tokens + s.jobs[best].max_tokens)
     }
     s.jobs[best].state = JOB_RUNNING
     s.jobs[best].provider_id = provider_id.clone()
@@ -442,31 +514,32 @@ pub fn store_chunk(mut s: Store, job_id: u64, text: str, now_ns: u64) -> u64 {
     s.jobs[ji].got_tokens
 }
 
-// Complete a running job. The ledger records ONLY gateway-counted tokens;
-// the provider's reported count is stored separately as a fraud signal
-// (TRD §2.6 discrepancy rule) and never affects served value or payouts.
-// `cached_tokens` is the provider's ADVISORY cached-token claim (TRD
-// §4.4): it is stored on the job and the ledger entry for the cache-hit
-// view and NOTHING else — value, cost and served totals are computed
-// from gateway-counted tokens alone, so an absurd claim changes only
-// the advisory number.
-pub fn store_complete(mut s: Store, job_id: u64, reported_tokens: u64, cached_tokens: u64) -> bool {
-    let ji = store_job_index(s, job_id)
-    if ji == std.u64.MAX {
-        return false
-    }
-    if s.jobs[ji].state != JOB_RUNNING {
-        return false
-    }
+// Shared completion bookkeeping for a RUNNING job whose gateway
+// counts are final. Served value is the TRD §4.4 weighted value:
+//
+//   weighted tokens = (prompt_tokens - cached) + completion + 0.1 * cached
+//
+// where prompt_tokens and completion tokens are GATEWAY-counted
+// (submission and stream respectively) and `cached_eff` is the
+// EFFECTIVE cached-input count (already capped — see store_complete).
+// The provider's reported total is stored separately as a fraud
+// signal (TRD §2.6 discrepancy rule) and never affects value.
+// The prompt text is dropped here: the job's content has been served,
+// and only the result is retained (for the reattach TTL).
+fn finalize_complete(mut s: Store, ji: u64, reported_tokens: u64, cached_eff: u64) -> bool {
     let qi = store_queue_index(s, s.jobs[ji].queue_id)
-    let tokens = s.jobs[ji].got_tokens
+    let job_id = s.jobs[ji].id
+    let completion = s.jobs[ji].got_tokens
+    let prompt_tokens = s.jobs[ji].prompt_tokens
     let job_queue = s.jobs[ji].queue_id.clone()
     let job_model = s.jobs[ji].model.clone()
-    let value = model_value(job_model, tokens)
+    let weighted = (prompt_tokens - cached_eff).to_f64() + completion.to_f64() + 0.1 * cached_eff.to_f64()
+    let value = model_value_f(job_model, weighted)
     s.jobs[ji].value = value
     s.jobs[ji].reported_tokens = reported_tokens
-    s.jobs[ji].cached_tokens = cached_tokens
+    s.jobs[ji].cached_tokens = cached_eff
     s.jobs[ji].lease_until_ns = 0
+    s.jobs[ji].prompt = "" // content served; never retained past the job's life (TRD §6)
     s.jobs[ji].state = JOB_DONE
     if qi != std.u64.MAX {
         s.queues[qi].in_flight -= 1
@@ -480,11 +553,12 @@ pub fn store_complete(mut s: Store, job_id: u64, reported_tokens: u64, cached_to
         job_id: job_id,
         queue_id: job_queue,
         model: job_model,
-        tokens: tokens,
+        tokens: completion,
+        prompt_tokens: prompt_tokens,
         value: value,
         cost: value * s.ratio,
         reported: reported_tokens,
-        cached_tokens: cached_tokens,
+        cached_tokens: cached_eff,
     })
     // fraud signal: accumulate the provider's claimed total separately
     let pid = s.jobs[ji].provider_id.clone()
@@ -500,6 +574,25 @@ pub fn store_complete(mut s: Store, job_id: u64, reported_tokens: u64, cached_to
         s.reports.push(ReportTotal { provider_id: pid, reported: reported_tokens })
     }
     true
+}
+
+// Complete a running job. `cached_claim` is the provider's ADVISORY
+// cached-token claim (TRD §4.4): it is CAPPED at the job's
+// gateway-counted prompt_tokens before it prices anything, so a
+// provider can neither inflate its cache discount past the real
+// input size nor deflate the job's value below the completion's
+// worth — the effective count is what the ledger records.
+pub fn store_complete(mut s: Store, job_id: u64, reported_tokens: u64, cached_claim: u64, now_ns: u64) -> bool {
+    let ji = store_job_index(s, job_id)
+    if ji == std.u64.MAX {
+        return false
+    }
+    if s.jobs[ji].state != JOB_RUNNING {
+        return false
+    }
+    let cached_eff = if cached_claim < s.jobs[ji].prompt_tokens { cached_claim } else { s.jobs[ji].prompt_tokens }
+    s.jobs[ji].done_ns = now_ns
+    finalize_complete(mut s, ji, reported_tokens, cached_eff)
 }
 
 // ---------- deposit recording (milestone 3, Stripe) ----------
@@ -522,18 +615,42 @@ pub fn store_stripe_seen(s: Store, event_id: str) -> bool {
 // or none. Returns the new queue's index, or MAX when the event was
 // already recorded or the queue id is taken — the caller treats MAX
 // as "already provisioned" and provisions nothing.
-pub fn store_record_deposit(mut s: Store, move d: Deposit, key_hash: str, budget: f64, maint_rate: f64) -> u64 {
+pub fn store_record_deposit(mut s: Store, move d: Deposit, key_hash: str, budget: f64, maint_rate: f64, tier: u64) -> u64 {
     if store_stripe_seen(s, d.event_id) {
         return std.u64.MAX
     }
     if store_queue_index(s, d.queue_id) != std.u64.MAX {
         return std.u64.MAX
     }
-    let qi = store_add_queue_full(mut s, d.queue_id, key_hash, budget, maint_rate)
+    let qi = store_add_queue_full(mut s, d.queue_id, key_hash, budget, maint_rate, tier, tier_net(tier))
     let event_id = d.event_id.clone()
     s.deposits.push(d)
     s.stripe_events.push(event_id)
     qi
+}
+
+// Record a charge.refunded for a deposit (PRD-conformance gap 15.4):
+// the deposit is marked refunded and the provisioned queue's key is
+// REVOKED — a refunded deposit must not leave a live, funded queue
+// behind. The refund's Stripe event id joins the seen set, so a
+// redelivery is a no-op at the handler's duplicate check. Returns
+// the revoked queue's id, or "" when nothing matched (unknown
+// payment intent, or the deposit was already refunded — in which
+// case the caller persists nothing and the delivery is ignored).
+pub fn store_record_refund(mut s: Store, event_id: str, payment_intent: str) -> str {
+    if payment_intent.len() == 0 || store_stripe_seen(s, event_id) {
+        return ""
+    }
+    for di in 0..s.deposits.len() {
+        if s.deposits[di].payment_intent == payment_intent && !s.deposits[di].refunded {
+            s.deposits[di].refunded = true
+            let qid = s.deposits[di].queue_id.clone()
+            let _ = store_revoke_queue(mut s, qid)
+            s.stripe_events.push(event_id.clone())
+            return qid
+        }
+    }
+    ""
 }
 
 // ---------- persistence replay & recovery (milestone 2) ----------
@@ -553,7 +670,7 @@ pub fn store_replay_pull(mut s: Store, job_id: u64, provider_id: str) -> bool {
         return false
     }
     if store_tranche(s, qi, s.jobs[ji]) == 1 {
-        s.queues[qi].maint_bucket -= model_value(s.jobs[ji].model, s.jobs[ji].max_tokens)
+        s.queues[qi].maint_bucket -= model_value(s.jobs[ji].model, s.jobs[ji].prompt_tokens + s.jobs[ji].max_tokens)
     }
     s.jobs[ji].state = JOB_RUNNING
     s.jobs[ji].provider_id = provider_id.clone()
@@ -565,39 +682,72 @@ pub fn store_replay_pull(mut s: Store, job_id: u64, provider_id: str) -> bool {
     true
 }
 
-// Replay one recorded completion: the event carries the gateway-counted
-// totals and the accumulated result (chunks are transient and are never
-// logged), so set them on the running job and run the normal completion
-// bookkeeping — the ledger entry is produced exactly once, here.
-pub fn store_replay_complete(mut s: Store, job_id: u64, got_tokens: u64, result: str, reported_tokens: u64, cached_tokens: u64) -> bool {
+// Replay one recorded completion: the event carries the final
+// gateway-counted totals (completion tokens, effective cached count,
+// prompt tokens) — never the result text (zero data retention) — so
+// set them on the running job and run the normal completion
+// bookkeeping: the ledger entry is produced exactly once, here, with
+// a value identical to the live completion's (same components, same
+// formula). The restored job is DONE with result_dropped set: its
+// metadata survives, its content does not, by design.
+pub fn store_replay_complete(mut s: Store, job_id: u64, got_tokens: u64, reported_tokens: u64, cached_eff: u64, prompt_tokens: u64) -> bool {
     let ji = store_job_index(s, job_id)
     if ji == std.u64.MAX || s.jobs[ji].state != JOB_RUNNING {
         return false
     }
     s.jobs[ji].got_tokens = got_tokens
-    s.jobs[ji].result = result.clone()
-    store_complete(mut s, job_id, reported_tokens, cached_tokens)
+    s.jobs[ji].prompt_tokens = prompt_tokens
+    s.jobs[ji].result_dropped = true
+    finalize_complete(mut s, ji, reported_tokens, cached_eff)
 }
 
-// Crash recovery, run once after load/replay: a job that was RUNNING
-// when the process died goes back to QUEUED with its partial metering
-// discarded (chunks were never persisted, so a re-run counts cleanly
-// from zero). It can never be double-charged: the ledger entry is
-// written only by completion, and this job never completed.
+// Crash recovery, run once after load/replay. ZERO DATA RETENTION
+// changes what recovery can honestly do (TRD §6, PRD-conformance gap
+// 13.1): job content is never persisted, so a job that had not
+// completed when the process died CANNOT be re-served — its prompt
+// exists nowhere. Such jobs (QUEUED or RUNNING) are therefore FAILED,
+// not requeued: the client sees a terminal failure and resubmits
+// (store_submit no longer lets a FAILED job hold its idempotency
+// key, so the retry creates a fresh job). §2.7's guarantee narrows
+// accordingly: the server-side job survives CONNECTION loss and
+// provider loss (leases, in-memory requeue), not process loss.
+// Completed jobs keep their metadata (counts, value, ledger) — the
+// ledger entry is written only by completion, so nothing here can
+// double-charge.
 pub fn store_recover(mut s: Store) {
     for ji in 0..s.jobs.len() {
-        if s.jobs[ji].state == JOB_RUNNING {
-            s.jobs[ji].state = JOB_QUEUED
+        if s.jobs[ji].state == JOB_RUNNING || s.jobs[ji].state == JOB_QUEUED {
+            s.jobs[ji].state = JOB_FAILED
             s.jobs[ji].provider_id = ""
             s.jobs[ji].got_tokens = 0
             s.jobs[ji].reported_tokens = 0
+            s.jobs[ji].prompt = ""
             s.jobs[ji].result = ""
+            s.jobs[ji].result_dropped = true
             s.jobs[ji].lease_until_ns = 0
         }
     }
     for qi in 0..s.queues.len() {
         s.queues[qi].in_flight = 0
     }
+}
+
+// Result pruning (TRD §6): drop the result text of jobs completed
+// longer ago than the store's result TTL. Metadata (counts, value,
+// ledger) is untouched — only content goes. Called on the reactor
+// tick, after held connections have been serviced, so a completion
+// is always deliverable before it can be pruned. Returns how many
+// results were dropped.
+pub fn store_prune_content(mut s: Store, now_ns: u64) -> u64 {
+    let dropped: u64 = 0
+    for ji in 0..s.jobs.len() {
+        if s.jobs[ji].state == JOB_DONE && !s.jobs[ji].result_dropped && s.jobs[ji].done_ns > 0 && now_ns >= s.jobs[ji].done_ns && now_ns - s.jobs[ji].done_ns >= s.result_ttl_ns {
+            s.jobs[ji].result = ""
+            s.jobs[ji].result_dropped = true
+            dropped += 1
+        }
+    }
+    dropped
 }
 
 // ---------- lease expiry (TRD §2.2) ----------
@@ -663,12 +813,15 @@ pub fn store_heartbeat(mut s: Store, provider_id: str, models: str, now_ns: u64)
 
 // ---------- invariant helpers (used by tests and /metrics) ----------
 
-// Worst queue's realized cost as a fraction of net revenue. The §2.5
-// amendment bounds this at 0.95 for any demand pattern and model mix.
+// Worst queue's realized cost as a fraction of ITS OWN tier's net
+// revenue. The §2.5 amendment bounds this at 0.95 for any demand
+// pattern and model mix — per tier, since a founding queue's net is
+// $193.90, not $242.45 (PRD-conformance gap 4.6).
 pub fn store_worst_cost_fraction(s: Store) -> f64 {
     let worst: f64 = 0.0
     for i in 0..s.queues.len() {
-        let frac = s.queues[i].served * s.ratio / NET_PER_QUEUE
+        let net = if s.queues[i].net > 0.0 { s.queues[i].net } else { NET_PER_QUEUE }
+        let frac = s.queues[i].served * s.ratio / net
         if frac > worst {
             worst = frac
         }
@@ -676,10 +829,11 @@ pub fn store_worst_cost_fraction(s: Store) -> f64 {
     worst
 }
 
-// Advisory cached-token aggregates (TRD §4.4): sums over ledger
-// entries of the providers' cached_tokens claims. Advisory only —
-// cross-checked against canary probes and TTFT distributions in
-// production; never an input to served value, cost, or payouts.
+// Cached-token aggregates (TRD §4.4): sums over ledger entries of
+// the EFFECTIVE cached-input counts — provider claims capped at each
+// job's prompt size at completion. These are the counts the weighted
+// value already priced at 0.1x; the raw claims are cross-checked
+// against canary probes and TTFT distributions in production.
 pub fn store_cached_tokens_total(s: Store) -> u64 {
     let total: u64 = 0
     for i in 0..s.ledger.len() {
@@ -741,7 +895,7 @@ fn run_one(mut s: Store, tokens: u64) -> u64 {
         return 0
     }
     let _ = store_chunk(mut s, id, words(tokens), 0)
-    let _ = store_complete(mut s, id, tokens, 0)
+    let _ = store_complete(mut s, id, tokens, 0, 0)
     id
 }
 
@@ -852,11 +1006,16 @@ test "metering: a provider that over-reports tokens cannot move the ledger" {
     // provider actually streams 10 tokens but claims 100,000
     let counted = store_chunk(mut s, id, "one two three four five six seven eight nine ten", 0)
     assert counted == 10
-    assert store_complete(mut s, id, 100000, 0)
+    assert store_complete(mut s, id, 100000, 0, 0)
     assert s.ledger.len() == 1
     assert s.ledger[0].tokens == 10 // gateway-counted, not the claim
     assert s.ledger[0].reported == 100000 // claim kept as fraud signal only
-    let expect = model_value("deepseek-flash", 10)
+    // CHANGED EXPECTATION (Fix D): served value now includes the
+    // gateway-counted prompt tokens (TRD §4.4) — the prompt "hi" is 1
+    // token, so the job is worth 11 weighted tokens, not 10. The old
+    // completion-only accounting is what the audit flagged.
+    assert s.ledger[0].prompt_tokens == 1
+    let expect = model_value("deepseek-flash", 11)
     assert s.ledger[0].value == expect
     assert store_queue_served(s, "q") == expect
     assert s.reports.len() == 1
@@ -903,7 +1062,15 @@ test "auth: only the key hash is stored, and revocation sticks" {
     assert !store_revoke_queue(mut s, "no-such-queue")
 }
 
-test "recovery: a running job requeues clean and completes exactly once" {
+test "recovery: an unfinished job FAILS on recovery and is never charged" {
+    // CHANGED SEMANTICS (Fix A / ZDR): prompts are never persisted, so
+    // a job that was unfinished at crash time cannot be re-served —
+    // its content is gone by design. Recovery FAILS it (the client
+    // sees a failure and retries fresh) instead of requeueing a job
+    // whose prompt no longer exists. TRD §2.7's "in-flight jobs are
+    // requeued" now holds only for connection/provider loss (lease
+    // expiry, same process), not for gateway restarts. Exactly-once
+    // charging is preserved: the failed attempt is never charged.
     let s = Store.new(DEFAULT_RATIO)
     let _ = store_add_queue(mut s, "q", "h-q")
     let id = store_submit(mut s, "q", "deepseek-flash", "hi", 100, "")
@@ -913,17 +1080,23 @@ test "recovery: a running job requeues clean and completes exactly once" {
     let _ = store_chunk(mut s, id, "partial words streamed", 0)
     store_recover(mut s)
     let ji = store_job_index(s, id)
-    assert s.jobs[ji].state == JOB_QUEUED
-    assert s.jobs[ji].got_tokens == 0 // partial metering discarded
+    assert s.jobs[ji].state == JOB_FAILED
     assert s.jobs[ji].result == ""
+    assert s.jobs[ji].result_dropped
+    assert s.jobs[ji].prompt == ""
     assert s.queues[0].in_flight == 0
     assert s.ledger.len() == 0 // never charged for the killed attempt
-    // the re-run completes and is charged exactly once
+    // the failed job can never be pulled again
+    assert store_pull(mut s, "test-provider", all_models(), 0) == 0
+    // the client's fresh retry is a new job and charges exactly once
+    let retry = store_submit(mut s, "q", "deepseek-flash", "hi", 100, "")
+    assert retry != id
     let done = run_one(mut s, 10)
-    assert done == id
+    assert done == retry
     assert s.ledger.len() == 1
     assert s.ledger[0].tokens == 10
-    assert store_queue_served(s, "q") == model_value("deepseek-flash", 10)
+    // prompt "hi" = 1 token, priced per TRD §4.4 (Fix D)
+    assert store_queue_served(s, "q") == model_value("deepseek-flash", 11)
 }
 
 test "controller: score burns with served value and regenerates with rest" {
@@ -931,7 +1104,8 @@ test "controller: score burns with served value and regenerates with rest" {
     let qi = store_add_queue(mut s, "q", "h-q")
     let _ = store_submit(mut s, "q", "deepseek-flash", "x", 10000, "")
     let _ = run_one(mut s, 10000)
-    let v = model_value("deepseek-flash", 10000)
+    // prompt "x" = 1 token, priced since Fix D: 10001 weighted tokens
+    let v = model_value("deepseek-flash", 10001)
     let after_burn = 100.0 - BURN_PER_DOLLAR * v
     assert s.queues[qi].score == after_burn
     store_tick(mut s)
@@ -968,10 +1142,11 @@ test "lease: an expired lease requeues the job; the re-run charges exactly once"
     let done = store_pull(mut s, "real-provider", all_models(), t0 + 2000000000 + DEFAULT_LEASE_NS)
     assert done == id
     let _ = store_chunk(mut s, id, words(10), t0 + 3000000000 + DEFAULT_LEASE_NS)
-    assert store_complete(mut s, id, 10, 0)
+    assert store_complete(mut s, id, 10, 0, 0)
     assert s.ledger.len() == 1
     assert s.ledger[0].tokens == 10
-    assert store_queue_served(s, "q") == model_value("deepseek-flash", 10)
+    // prompt "hi" = 1 token, priced since Fix D: 11 weighted tokens
+    assert store_queue_served(s, "q") == model_value("deepseek-flash", 11)
 }
 
 test "lease: chunk posts and heartbeats extend the lease past its nominal expiry" {
@@ -991,32 +1166,184 @@ test "lease: chunk posts and heartbeats extend the lease past its nominal expiry
     assert s.jobs[store_job_index(s, id)].state == JOB_RUNNING
     // and it completes normally, long past the nominal 30s lease
     let _ = store_chunk(mut s, id, "two", t0 + 70000000000)
-    assert store_complete(mut s, id, 2, 0)
+    assert store_complete(mut s, id, 2, 0, 0)
     assert s.ledger.len() == 1
     assert s.ledger[0].tokens == 2
 }
 
-test "cached_tokens: advisory only — an absurd claim cannot move value, cost, or served" {
-    // TRD §4.4: cached_tokens is the provider's claim about KV-cache
-    // hits. It is stored for the cache-hit view and cross-checking;
-    // accounting runs on gateway-counted tokens alone.
+test "cached_tokens: priced at 10% of list, and the claim is CAPPED at prompt_tokens" {
+    // TRD §4.4 (Fix D): served weighted tokens =
+    //   (prompt - cached) + completion + 0.1 * cached
+    // cached is the provider's advisory claim, but it is CAPPED at the
+    // gateway-counted prompt_tokens before it touches value — a liar
+    // can neither inflate value (claim > prompt would mint phantom
+    // full-price tokens in the old completion-only reading) nor
+    // deflate it below the 10%-of-prompt floor. CHANGED EXPECTATION:
+    // the pre-fix test pinned "claim stored raw, value untouched";
+    // now the EFFECTIVE (capped) count is what the ledger records.
     let s = Store.new(DEFAULT_RATIO)
     let _ = store_add_queue(mut s, "q", "h-q")
-    let id = store_submit(mut s, "q", "deepseek-flash", "hi", 100, "")
-    assert store_pull(mut s, "cache-liar", all_models(), 0) == id
+    // honest claim: 100-token prompt, 40 cached, 4 completion tokens
+    // weighted = (100-40) + 4 + 0.1*40 = 68
+    let id = store_submit(mut s, "q", "deepseek-flash", words(100), 100, "")
+    assert store_pull(mut s, "cache-honest", all_models(), 0) == id
     let counted = store_chunk(mut s, id, "one two three four", 0)
     assert counted == 4
-    // the claim: 999,999,999 cached tokens against 4 real ones
-    assert store_complete(mut s, id, 4, 999999999)
+    assert store_complete(mut s, id, 4, 40, 0)
     assert s.ledger.len() == 1
-    assert s.ledger[0].cached_tokens == 999999999 // the claim is stored, advisory
-    assert s.ledger[0].tokens == 4 // gateway-counted, untouched by the claim
-    let expect = model_value("deepseek-flash", 4)
+    assert s.ledger[0].prompt_tokens == 100
+    assert s.ledger[0].cached_tokens == 40
+    assert s.ledger[0].tokens == 4
+    let expect = model_value_f("deepseek-flash", 68.0)
     assert s.ledger[0].value == expect
     assert s.ledger[0].cost == expect * DEFAULT_RATIO
     assert store_queue_served(s, "q") == expect
-    assert store_cached_tokens_total(s) == 999999999
-    assert store_cached_tokens_for_queue(s, "q") == 999999999
+    // liar claim: 999,999,999 cached against a 100-token prompt —
+    // capped at 100, so weighted = 0 + 4 + 0.1*100 = 14, and the
+    // ledger records the effective 100, never the raw claim
+    let id2 = store_submit(mut s, "q", "deepseek-flash", words(100), 100, "")
+    assert store_pull(mut s, "cache-liar", all_models(), 0) == id2
+    let _ = store_chunk(mut s, id2, "one two three four", 0)
+    assert store_complete(mut s, id2, 4, 999999999, 0)
+    assert s.ledger.len() == 2
+    assert s.ledger[1].cached_tokens == 100 // capped at prompt_tokens
+    assert s.ledger[1].value == model_value_f("deepseek-flash", 14.0)
+    assert store_cached_tokens_total(s) == 140 // 40 + capped 100
+    assert store_cached_tokens_for_queue(s, "q") == 140
     assert store_cached_tokens_for_queue(s, "other") == 0
-    assert store_gateway_tokens_total(s) == 4
+    assert store_gateway_tokens_total(s) == 8
+}
+
+test "input metering: prompt tokens are priced at the model's list rate" {
+    // Fix D / TRD §4.4: the gateway counts prompt tokens itself at
+    // submission; served value is prompt + completion (less the
+    // cached discount), never completion alone. Hand-computed:
+    // prompt 1000, cached 250, completion 100 ->
+    // weighted = 750 + 100 + 25 = 875.
+    let s = Store.new(DEFAULT_RATIO)
+    let _ = store_add_queue(mut s, "q", "h-q")
+    let id = store_submit(mut s, "q", "deepseek-flash", words(1000), 100, "")
+    assert s.jobs[store_job_index(s, id)].prompt_tokens == 1000
+    assert store_pull(mut s, "p", all_models(), 0) == id
+    let _ = store_chunk(mut s, id, words(100), 0)
+    assert store_complete(mut s, id, 100, 250, 0)
+    assert s.ledger.len() == 1
+    assert s.ledger[0].prompt_tokens == 1000
+    assert s.ledger[0].tokens == 100
+    assert s.ledger[0].cached_tokens == 250
+    assert s.ledger[0].value == model_value_f("deepseek-flash", 875.0)
+    // a prompt-only job (zero completion) still has value: the input
+    // was processed and must be priced
+    let id2 = store_submit(mut s, "q", "deepseek-flash", words(10), 100, "")
+    assert store_pull(mut s, "p", all_models(), 0) == id2
+    assert store_complete(mut s, id2, 0, 0, 0)
+    assert s.ledger.len() == 2
+    assert s.ledger[1].value == model_value("deepseek-flash", 10)
+}
+
+test "tiers: founding and standard queues carry their own budget and maintenance" {
+    // Fix B / audit gap 4.6: the founding cohort pays $200/mo (net
+    // $193.90 after fees), the standard tier $250/mo (net $242.45).
+    // B = 0.8 * net / ratio for EACH tier — a founding queue funded at
+    // the standard budget would break the 0.95x-net worst case.
+    let b_std = store_budget_tier(TIER_STANDARD, DEFAULT_RATIO)
+    let b_fnd = store_budget_tier(TIER_FOUNDING, DEFAULT_RATIO)
+    assert (b_std - 0.8 * NET_STANDARD / DEFAULT_RATIO).abs() < 0.000001
+    assert (b_fnd - 0.8 * NET_FOUNDING / DEFAULT_RATIO).abs() < 0.000001
+    assert (b_std - 352.6545).abs() < 0.001 // ~$352.65 at ratio 0.55
+    assert (b_fnd - 282.0363).abs() < 0.001 // ~$282.04 at ratio 0.55
+    assert b_fnd < b_std
+    // maintenance is sized on the tier's own net too:
+    // rate = (15% of net / worst-case ratio 0.75) / 720 hours
+    assert (store_maint_rate_tier(TIER_FOUNDING) - (MAINT_FRACTION * NET_FOUNDING / MAINT_WORST_RATIO) / MONTH_HOURS).abs() < 0.000000001
+    assert (store_maint_rate_tier(TIER_STANDARD) - (MAINT_FRACTION * NET_PER_QUEUE / MAINT_WORST_RATIO) / MONTH_HOURS).abs() < 0.000000001
+    assert store_maint_rate_tier(TIER_FOUNDING) < store_maint_rate_tier(TIER_STANDARD)
+    // the wrappers stay standard-tier (admin default)
+    assert store_budget(DEFAULT_RATIO) == b_std
+    assert store_maint_rate() == store_maint_rate_tier(TIER_STANDARD)
+    // provisioning pins tier + net on the queue itself
+    let s = Store.new(DEFAULT_RATIO)
+    let qi = store_add_queue_tier(mut s, "founding-q", "h-f", TIER_FOUNDING)
+    assert s.queues[qi].tier == TIER_FOUNDING
+    assert s.queues[qi].net == NET_FOUNDING
+    assert s.queues[qi].budget == b_fnd
+    assert s.queues[qi].maint_rate == store_maint_rate_tier(TIER_FOUNDING)
+    let qi2 = store_add_queue(mut s, "standard-q", "h-s")
+    assert s.queues[qi2].tier == TIER_STANDARD
+    assert s.queues[qi2].net == NET_STANDARD
+    assert s.queues[qi2].budget == b_std
+}
+
+test "solvency: a flooding FOUNDING queue can never cost more than 95% of founding net" {
+    // Fix B: the same flood as the standard-tier solvency test, run
+    // against a founding queue alone. The bound that must hold is
+    // 0.95 x $193.90 — if the controller silently used the standard
+    // budget/maintenance anywhere, realized cost would blow past it.
+    let s = Store.new(DEFAULT_RATIO)
+    let _ = store_add_queue_tier(mut s, "flood", "h-flood", TIER_FOUNDING)
+    for _t in 0..200 {
+        for _n in 0..8 {
+            let _ = store_submit(mut s, "flood", "kimi-pro", "attack", 200000, "")
+        }
+        loop {
+            if run_one(mut s, 200000) == 0 {
+                break
+            }
+        }
+        store_tick(mut s)
+    }
+    for _t in 0..100 {
+        for _n in 0..64 {
+            let _ = store_submit(mut s, "flood", "deepseek-flash", "trickle", 1000, "")
+        }
+        loop {
+            if run_one(mut s, 1000) == 0 {
+                break
+            }
+        }
+        store_tick(mut s)
+    }
+    let served = store_queue_served(s, "flood")
+    // it did burn through the FOUNDING budget into maintenance...
+    assert served > store_budget_tier(TIER_FOUNDING, DEFAULT_RATIO)
+    // ...but realized cost stays under 0.95 x founding net
+    assert served * DEFAULT_RATIO <= 0.95 * NET_FOUNDING + 0.01
+    assert store_worst_cost_fraction(s) <= 0.95 + 0.001
+}
+
+test "retention: prompt dies at completion; result dies at completion + TTL" {
+    // Fix A / TRD §6: content is memory-only and short-lived. The
+    // prompt is dropped the moment the job completes (the provider
+    // already has it); the result survives only for the reattach TTL,
+    // then store_prune_content drops it. Metadata (counts, hash,
+    // value) is kept forever — that is all the product ever meters.
+    let s = Store.new(DEFAULT_RATIO)
+    s.result_ttl_ns = 1000
+    let _ = store_add_queue(mut s, "q", "h-q")
+    let id = store_submit(mut s, "q", "deepseek-flash", "secret prompt words", 100, "k-ret")
+    assert s.jobs[store_job_index(s, id)].prompt == "secret prompt words"
+    assert store_pull(mut s, "p", all_models(), 0) == id
+    let _ = store_chunk(mut s, id, "the answer text", 0)
+    assert store_complete(mut s, id, 3, 0, 5000) // completes at t=5000ns
+    let ji = store_job_index(s, id)
+    assert s.jobs[ji].prompt == "" // prompt pruned at completion
+    assert s.jobs[ji].prompt_hash == content_hash("secret prompt words") // hash kept
+    assert s.jobs[ji].result == "the answer text" // result held for reattach
+    assert !s.jobs[ji].result_dropped
+    // inside the TTL nothing is pruned; at done+TTL it is
+    assert store_prune_content(mut s, 5999) == 0
+    assert s.jobs[ji].result == "the answer text"
+    assert store_prune_content(mut s, 6000) == 1
+    assert s.jobs[ji].result == ""
+    assert s.jobs[ji].result_dropped
+    // pruning is idempotent, and the metering record is untouched
+    assert store_prune_content(mut s, 999999) == 0
+    assert s.ledger.len() == 1
+    assert s.ledger[0].tokens == 3
+    // and the pruned job no longer traps its idempotency key: a
+    // resubmission with the same key mints a fresh job instead of
+    // reattaching to a result that no longer exists
+    let again = store_submit(mut s, "q", "deepseek-flash", "secret prompt words", 100, "k-ret")
+    assert again != id
+    assert s.jobs[store_job_index(s, again)].state == JOB_QUEUED
 }

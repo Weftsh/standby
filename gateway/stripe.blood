@@ -191,6 +191,15 @@ pub fn stripe_event_type(body: str) -> str {
     sx_json_str(body, "type")
 }
 
+// The payment intent id ("pi_..."). Both event shapes this gateway
+// handles carry it on the data object: the checkout session (recorded
+// on the deposit at provisioning, so a later refund can find it) and
+// the charge in a charge.refunded event. The first "payment_intent"
+// in the payload is the data object's in both shapes.
+pub fn stripe_payment_intent(body: str) -> str {
+    sx_json_str(body, "payment_intent")
+}
+
 // The checkout session id: the first "id" inside "data".
 pub fn stripe_session_id(body: str) -> str {
     let at = body.find("\"data\"") ?? std.u64.MAX
@@ -407,6 +416,18 @@ test "stripe extraction: product match via session metadata, null ref tag" {
     assert stripe_ref_tag(body) == ""
     assert stripe_answers(body) == ""
     assert stripe_session_id(body) == "cs_9"
+}
+
+test "stripe extraction: payment intent from session and charge payloads" {
+    // Fix F plumbing: the deposit path records the session's payment
+    // intent; a charge.refunded event is matched back to the deposit
+    // through the charge's payment intent. Both shapes extract here.
+    let session = "{\"id\":\"evt_1\",\"type\":\"checkout.session.completed\",\"data\":{\"object\":{\"id\":\"cs_1\",\"payment_intent\":\"pi_session_1\",\"amount_total\":5000}}}"
+    assert stripe_payment_intent(session) == "pi_session_1"
+    let charge = "{\"id\":\"evt_2\",\"type\":\"charge.refunded\",\"data\":{\"object\":{\"id\":\"ch_1\",\"amount\":5000,\"amount_refunded\":5000,\"payment_intent\":\"pi_session_1\",\"refunded\":true}}}"
+    assert stripe_event_type(charge) == "charge.refunded"
+    assert stripe_payment_intent(charge) == "pi_session_1"
+    assert stripe_payment_intent("{\"id\":\"evt_3\",\"type\":\"ping\"}") == ""
 }
 
 test "stripe queue id: deterministic per event, distinct across events" {

@@ -133,6 +133,120 @@ fn json_str(body: str, key: str) -> str {
     out.to_str() ?? ""
 }
 
+// find_sub starting the search at a byte offset (MAX when absent).
+fn find_sub_from(s: str, needle: str, from: u64) -> u64 {
+    if from >= s.len() {
+        return std.u64.MAX
+    }
+    let at = find_sub(s[from..s.len()], needle)
+    if at == std.u64.MAX {
+        return std.u64.MAX
+    }
+    from + at
+}
+
+// json_str with a starting offset; also returns the offset just past
+// the value's closing quote (MAX when the field is absent or not a
+// string). Same escape handling as json_str.
+fn json_str_at(body: str, key: str, from: u64) -> (str, u64) {
+    let pat = "\"${key}\""
+    let at = find_sub_from(body, pat, from)
+    if at == std.u64.MAX {
+        return ("", std.u64.MAX)
+    }
+    let rest = body[at + pat.len()..body.len()]
+    let colon = find_sub(rest, ":")
+    if colon == std.u64.MAX {
+        return ("", std.u64.MAX)
+    }
+    let i = at + pat.len() + colon + 1
+    while i < body.len() && (body.byte(i) == 32 || body.byte(i) == 9 || body.byte(i) == 10 || body.byte(i) == 13) {
+        i += 1
+    }
+    if i >= body.len() || body.byte(i) != 34 {
+        return ("", std.u64.MAX)
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    let j = i + 1
+    while j < body.len() {
+        let ch = body.byte(j)
+        if ch == 92 && j + 1 < body.len() {
+            let n = body.byte(j + 1)
+            if n == 110 {
+                out.push_byte(10)
+            } else if n == 116 {
+                out.push_byte(9)
+            } else if n == 114 {
+                out.push_byte(13)
+            } else {
+                out.push_byte(n)
+            }
+            j += 2
+        } else if ch == 34 {
+            return (out.to_str() ?? "", j + 1)
+        } else {
+            out.push_byte(ch)
+            j += 1
+        }
+    }
+    ("", std.u64.MAX)
+}
+
+// Serialize the FULL messages array of a chat request (Fix C / audit
+// gap 1.6). The pre-fix handler kept only the FIRST "content" field in
+// the body, silently truncating every conversation after its first
+// message. The serialization is deterministic and canonical:
+//
+//   [{"role": "<role>", "content": "<content>"}, ...]
+//
+// every message in request order, content byte-faithful (escapes are
+// decoded on extraction and re-encoded canonically here). This string
+// IS the job's prompt: the provider passes it through unmutated and
+// the backend applies its own chat template. Pairing rule: roles are
+// scanned in order; a role's content is the first "content" field
+// after it that precedes the next "role" field — a message whose
+// content is not a plain string (parts arrays, tool calls: out of
+// scope at this milestone) serializes with empty content. Returns ""
+// when the body has no messages array with at least one role.
+fn extract_messages(body: str) -> str {
+    let mstart = find_sub(body, "\"messages\"")
+    if mstart == std.u64.MAX {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("[")
+    let pos = mstart
+    let count: u64 = 0
+    loop {
+        let (role, rend) = json_str_at(body, "role", pos)
+        if rend == std.u64.MAX {
+            break
+        }
+        let content_at = find_sub_from(body, "\"content\"", rend)
+        let next_role_at = find_sub_from(body, "\"role\"", rend)
+        let content = ""
+        let next = rend
+        if content_at != std.u64.MAX && (next_role_at == std.u64.MAX || content_at < next_role_at) {
+            let (cv, cend) = json_str_at(body, "content", rend)
+            content = cv
+            if cend != std.u64.MAX {
+                next = cend
+            }
+        }
+        if count > 0 {
+            out.push_str(", ")
+        }
+        out.push_str("{\"role\": \"${json_escape(role)}\", \"content\": \"${json_escape(content)}\"}")
+        count += 1
+        pos = next
+    }
+    if count == 0 {
+        return ""
+    }
+    out.push_str("]")
+    out.to_str() ?? ""
+}
+
 fn json_u64(body: str, key: str) -> u64 {
     let pat = "\"${key}\""
     let at = find_sub(body, pat)
@@ -229,6 +343,18 @@ fn api_key_of(req: str) -> str {
         }
     }
     header_value(req, "x-api-key")
+}
+
+// Provider-route authentication (Fix E / audit gap 13.6): when
+// STANDBY_PROVIDER_SECRET is set, every /internal/* route requires
+// the X-Provider-Secret header to match it, compared in constant
+// time. When unset (local dev), every request passes — behavior is
+// exactly what it was before the secret existed.
+fn provider_ok(s: Server, req: str) -> bool {
+    if s.provider_secret.len() == 0 {
+        return true
+    }
+    stripe_ct_eq(header_value(req, "x-provider-secret"), s.provider_secret)
 }
 
 // FNV-1a fingerprint, hex — the reattach key when a client sends no
@@ -415,6 +541,7 @@ pub struct Server {
     gw: Store,
     persist: Persist, // Postgres event log + snapshots (persist.blood)
     admin_token: str, // "" = admin surface disabled
+    provider_secret: str, // "" = /internal/* unauthenticated (local dev only)
     stripe_secret: str,
     stripe_product: str, // deposit product id the webhook provisions for
     data_dir: str, // for the operator outbox (outbox.jsonl)
@@ -604,14 +731,21 @@ fn respond_error(mut c: Conn, status: str, message: str) {
 
 fn job_json(s: Store, ji: u64) -> str {
     let j = s.jobs[ji]
-    let result = if j.state == JOB_DONE { "\"${json_escape(j.result)}\"" } else { "null" }
-    "{\"id\": ${j.id}, \"object\": \"job\", \"status\": \"${job_status_name(j.state)}\", \"model\": \"${j.model}\", \"queue\": \"${j.queue_id}\", \"gateway_tokens\": ${j.got_tokens}, \"reported_tokens\": ${j.reported_tokens}, \"value_cents\": ${cents(j.value)}, \"result\": ${result}}"
+    // The result text is served only while it is actually held: after
+    // the retention TTL (or a restart) it is gone by design (ZDR) and
+    // the field reads null even though the job is done — the counts
+    // and value below are the durable record.
+    let result = if j.state == JOB_DONE && !j.result_dropped { "\"${json_escape(j.result)}\"" } else { "null" }
+    "{\"id\": ${j.id}, \"object\": \"job\", \"status\": \"${job_status_name(j.state)}\", \"model\": \"${j.model}\", \"queue\": \"${j.queue_id}\", \"gateway_tokens\": ${j.got_tokens}, \"reported_tokens\": ${j.reported_tokens}, \"prompt_tokens\": ${j.prompt_tokens}, \"cached_tokens\": ${j.cached_tokens}, \"value_cents\": ${cents(j.value)}, \"result\": ${result}}"
 }
 
 fn completion_json(s: Store, ji: u64) -> str {
     let j = s.jobs[ji]
-    let prompt_tokens = count_tokens(j.prompt)
-    "{\"id\": \"chatcmpl-${j.id}\", \"object\": \"chat.completion\", \"created\": 0, \"model\": \"${j.model}\", \"choices\": [{\"index\": 0, \"message\": {\"role\": \"assistant\", \"content\": \"${json_escape(j.result)}\"}, \"finish_reason\": \"stop\"}], \"usage\": {\"prompt_tokens\": ${prompt_tokens}, \"completion_tokens\": ${j.got_tokens}, \"total_tokens\": ${prompt_tokens + j.got_tokens}}}"
+    // prompt_tokens is the gateway's own count, taken at submission
+    // and stored on the job — the prompt text itself is dropped at
+    // completion (ZDR), so it can no longer be recounted here.
+    let prompt_tokens = j.prompt_tokens
+    "{\"id\": \"chatcmpl-${j.id}\", \"object\": \"chat.completion\", \"created\": 0, \"model\": \"${j.model}\", \"choices\": [{\"index\": 0, \"message\": {\"role\": \"assistant\", \"content\": \"${json_escape(j.result)}\"}, \"finish_reason\": \"stop\"}], \"usage\": {\"prompt_tokens\": ${prompt_tokens}, \"completion_tokens\": ${j.got_tokens}, \"total_tokens\": ${prompt_tokens + j.got_tokens}, \"prompt_tokens_details\": {\"cached_tokens\": ${j.cached_tokens}}}}"
 }
 
 fn sse_chunk(model: str, delta: str, finish: str) -> str {
@@ -886,6 +1020,25 @@ fn handle_stripe_event(mut s: Server, mut c: Conn, body: str) needs { std.sys.Fs
         respond(mut c, "200 OK", "{\"received\": true, \"duplicate\": true}")
         return
     }
+    // Refunds revoke (Fix F / audit gap 15.4): a charge.refunded for a
+    // deposit's payment intent marks the deposit refunded and revokes
+    // the provisioned queue's key — a refunded buyer keeps no live,
+    // funded queue. Matched refunds are logged (the event makes the
+    // revocation replayable and the redelivery a seen-duplicate);
+    // unmatched ones (some other product's charge) are acknowledged
+    // and ignored, unlogged, so a refund that arrives before its
+    // deposit can still match on redelivery.
+    if stripe_event_type(body) == "charge.refunded" {
+        let pi = stripe_payment_intent(body)
+        let qid = store_record_refund(mut s.gw, event_id, pi)
+        if qid.len() > 0 {
+            log_event(mut s, ev_refund_body(event_id, pi))
+            respond(mut c, "200 OK", "{\"received\": true, \"refunded\": \"${json_escape(qid)}\"}")
+        } else {
+            respond(mut c, "200 OK", "{\"received\": true, \"ignored\": \"refund unmatched\"}")
+        }
+        return
+    }
     if stripe_event_type(body) != "checkout.session.completed" {
         respond(mut c, "200 OK", "{\"received\": true, \"ignored\": \"event type\"}")
         return
@@ -896,11 +1049,16 @@ fn handle_stripe_event(mut s: Server, mut c: Conn, body: str) needs { std.sys.Fs
     }
     // A paid deposit: provision exactly one queue through the same
     // store path the admin endpoint uses, and record the deposit.
+    // Deposits are the FOUNDING cohort ($200/mo), so the queue is
+    // provisioned with the founding budget and maintenance (Fix B) —
+    // never the standard tier's, which would overspend the cohort's
+    // 0.95x-net solvency bound. The session's payment intent is
+    // recorded so a later charge.refunded can find this deposit.
     let queue_id = stripe_queue_id(event_id)
     let key = gen_api_key()
     let kh = hash_api_key(key)
-    let budget = store_budget(s.gw.ratio)
-    let maint = store_maint_rate()
+    let budget = store_budget_tier(TIER_FOUNDING, s.gw.ratio)
+    let maint = store_maint_rate_tier(TIER_FOUNDING)
     let d = Deposit {
         event_id: event_id.clone(),
         session_id: stripe_session_id(body),
@@ -910,8 +1068,10 @@ fn handle_stripe_event(mut s: Server, mut c: Conn, body: str) needs { std.sys.Fs
         currency: stripe_currency(body),
         ref_tag: stripe_ref_tag(body),
         answers: stripe_answers(body),
+        payment_intent: stripe_payment_intent(body),
+        refunded: false,
     }
-    let qi = store_record_deposit(mut s.gw, d, kh, budget, maint)
+    let qi = store_record_deposit(mut s.gw, d, kh, budget, maint, TIER_FOUNDING)
     if qi == std.u64.MAX {
         respond(mut c, "200 OK", "{\"received\": true, \"duplicate\": true}")
         return
@@ -936,11 +1096,16 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
         return
     }
     if req.starts_with("GET /internal/metrics") {
+        if !provider_ok(s, req) {
+            respond_error(mut c, "401 Unauthorized", "invalid provider secret")
+            return
+        }
         let worst = store_worst_cost_fraction(s.gw)
-        // Advisory cache view (TRD §4.4): providers' cached_tokens
-        // claims, summed globally and per queue, next to the
-        // gateway-counted totals they are a claim ABOUT. The claims
-        // never feed served value, cost, or payouts.
+        // Cache view (TRD §4.4): the EFFECTIVE cached-token counts
+        // (each completion's claim capped at that job's prompt_tokens
+        // — see store_complete), summed globally and per queue, next
+        // to the gateway-counted totals. Raw claims are never summed:
+        // an uncapped claim could dwarf the real totals it describes.
         let cached_total = store_cached_tokens_total(s.gw)
         let gateway_total = store_gateway_tokens_total(s.gw)
         let by_queue = std.bytes.Bytes.with_capacity(256)
@@ -1037,16 +1202,21 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
             }
             let key = gen_api_key()
             let kh = hash_api_key(key)
-            let qi = store_add_queue(mut s.gw, qid, kh)
+            // Price tier (Fix B): "tier": "founding" provisions at the
+            // founding cohort's budget/maintenance; anything else (or
+            // absent) is the standard tier — the safe default, since
+            // founding is the cheaper plan.
+            let tier = tier_named(json_str(body, "tier"))
+            let qi = store_add_queue_tier(mut s.gw, qid, kh, tier)
             let q = s.gw.queues[qi]
-            log_event(mut s, ev_queue_body(qid, kh, q.budget, q.maint_rate))
+            log_event(mut s, ev_queue_body(qid, kh, q.budget, q.maint_rate, q.tier, q.net))
             if owner > 0 {
                 let mb = oauth_add_member(mut s.gw, qid, owner, "owner")
                 log_oauth(mut s, mb)
             }
             // The plaintext key is returned exactly once, here.
             let extra = if owner > 0 { ", \"owner_user_id\": ${owner}" } else { "" }
-            respond(mut c, "201 Created", "{\"queue\": \"${json_escape(qid)}\", \"api_key\": \"${key}\"${extra}}")
+            respond(mut c, "201 Created", "{\"queue\": \"${json_escape(qid)}\", \"api_key\": \"${key}\", \"tier\": \"${tier_name(tier)}\"${extra}}")
             return
         }
         respond_error(mut c, "404 Not Found", "unknown admin route")
@@ -1054,6 +1224,14 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
     }
 
     // --- provider pull protocol (TRD §3) ---
+    // One auth gate for the whole /internal/* surface (Fix E): with
+    // STANDBY_PROVIDER_SECRET set, heartbeat/pull/chunk/complete all
+    // require the shared-secret header; metrics is gated at its own
+    // branch above (it is a GET and sits earlier in the dispatch).
+    if req.starts_with("POST /internal/") && !provider_ok(s, req) {
+        respond_error(mut c, "401 Unauthorized", "invalid provider secret")
+        return
+    }
     if req.starts_with("POST /internal/heartbeat") {
         let pid = json_str(body, "provider_id")
         store_heartbeat(mut s.gw, pid, body, now)
@@ -1084,11 +1262,14 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
         }
         if req.contains("/complete") {
             let reported = json_u64(body, "reported_tokens")
-            // ADVISORY cached-token claim (TRD §4.4): recorded on the
-            // ledger entry for the cache-hit view; accounting ignores it.
+            // cached-token claim (TRD §4.4): the provider's advisory
+            // count of KV-cache-hit input tokens. store_complete caps
+            // it at the job's gateway-counted prompt_tokens and prices
+            // the capped count at 10% of list — the raw claim itself
+            // never touches the ledger.
             let cached = json_u64(body, "cached_tokens")
             let ji = store_job_index(s.gw, id)
-            if store_complete(mut s.gw, id, reported, cached) {
+            if store_complete(mut s.gw, id, reported, cached, now) {
                 log_event(mut s, ev_complete_body(s.gw.jobs[ji]))
                 let j = s.gw.jobs[ji]
                 respond(mut c, "200 OK", "{\"ok\": true, \"gateway_tokens\": ${j.got_tokens}, \"value_cents\": ${cents(j.value)}}")
@@ -1152,10 +1333,18 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
             respond_error(mut c, "400 Bad Request", "unknown model")
             return
         }
-        // Milestone-1 prompt extraction: "prompt" if present, else the
-        // first "content" field of the messages array.
+        // Prompt selection (Fix C): an explicit "prompt" field wins;
+        // otherwise the FULL messages array is serialized in order
+        // (extract_messages) — never just the first message. The old
+        // first-"content" fallback remains only for bodies with no
+        // usable messages array at all.
         let prompt0 = json_str(body, "prompt")
-        let prompt = if prompt0.len() > 0 { prompt0 } else { json_str(body, "content") }
+        let prompt = if prompt0.len() > 0 {
+            prompt0
+        } else {
+            let msgs = extract_messages(body)
+            if msgs.len() > 0 { msgs } else { json_str(body, "content") }
+        }
         let max_tokens = json_u64(body, "max_tokens")
         let stream = json_true(body, "stream")
         let idem0 = header_value(req, "idempotency-key")
@@ -1167,6 +1356,16 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
             log_event(mut s, ev_submit_body(s.gw.jobs[ji]))
         }
         if s.gw.jobs[ji].state == JOB_DONE {
+            if s.gw.jobs[ji].result_dropped {
+                // The job completed but its result text is gone —
+                // pruned after the retention TTL, or lost in a
+                // restart (content is never persisted, by design).
+                // The honest answer is 410, never a fabricated empty
+                // completion; resubmitting mints a fresh job (the
+                // store's dedupe no longer matches pruned jobs).
+                respond_error(mut c, "410 Gone", "job ${id} completed but its result is no longer retained (zero-retention policy); resubmit the request")
+                return
+            }
             // reattach to a finished job: answer immediately
             if stream {
                 push_str(mut c.outbox, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
@@ -1282,6 +1481,10 @@ fn tick(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll,
     // mutation (the job's submit event already describes it, and a
     // completion event is still the only path to a ledger entry).
     let _ = store_expire_leases(mut s.gw, now)
+    // Retention sweep (TRD §6): drop completed jobs' result text once
+    // its reattach TTL has passed. Runtime-only state (content is
+    // never persisted), so nothing is logged.
+    let _ = store_prune_content(mut s.gw, now)
     let holding: Vec<i32> = Vec.new()
     {
         let items = s.clients.view_linear()
@@ -1319,12 +1522,13 @@ fn tick(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll,
 
 // ---------- main loop ----------
 
-pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, move gw: Store, move persist: Persist, admin_token: str, stripe_secret: str, stripe_product: str, data_dir: str, move providers: Vec<OAuthProvider>, public_url: str, portal_dir: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Random, Libpq } {
+pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, move gw: Store, move persist: Persist, admin_token: str, provider_secret: str, stripe_secret: str, stripe_product: str, data_dir: str, move providers: Vec<OAuthProvider>, public_url: str, portal_dir: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Random, Libpq } {
     let s = Server {
         clients: Vec.new_linear<Client>(),
         gw: gw,
         persist: persist,
         admin_token: admin_token.clone(),
+        provider_secret: provider_secret.clone(),
         stripe_secret: stripe_secret.clone(),
         stripe_product: stripe_product.clone(),
         data_dir: data_dir.clone(),
@@ -1387,7 +1591,7 @@ pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, move gw: Store, move p
     }
 }
 
-pub fn serve(port: u16, move gw: Store, move persist: Persist, admin_token: str, stripe_secret: str, stripe_product: str, data_dir: str, move providers: Vec<OAuthProvider>, public_url: str, portal_dir: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Random, Libpq } fails { std.sys.IoError } {
+pub fn serve(port: u16, move gw: Store, move persist: Persist, admin_token: str, provider_secret: str, stripe_secret: str, stripe_product: str, data_dir: str, move providers: Vec<OAuthProvider>, public_url: str, portal_dir: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Random, Libpq } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1024, v6_only: .None })?
     let blocked: Option<std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(listener, true)?
@@ -1411,7 +1615,7 @@ pub fn serve(port: u16, move gw: Store, move persist: Persist, admin_token: str,
         },
         .Some(queue) => {
             let q = queue
-            let stopped = run(listener, mut q, move gw, move persist, admin_token, stripe_secret, stripe_product, data_dir, move providers, public_url, portal_dir, hold_ns, keepalive_ns, controller_tick_ns)
+            let stopped = run(listener, mut q, move gw, move persist, admin_token, provider_secret, stripe_secret, stripe_product, data_dir, move providers, public_url, portal_dir, hold_ns, keepalive_ns, controller_tick_ns)
             std.sys.Poll.close(mut q) ?? ()
             close_fd(move listener)
             fail stopped
@@ -1438,6 +1642,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
     let raw_url = std.sys.Env.var("STANDBY_DATABASE_URL") ?? ""
     let db_url = if raw_url.len() > 0 { raw_url } else { DEFAULT_DATABASE_URL.clone() }
     let admin_token = std.sys.Env.var("STANDBY_ADMIN_TOKEN") ?? ""
+    // Provider shared secret (Fix E / audit gap 13.6): when set, every
+    // /internal/* route requires the X-Provider-Secret header. Unset =
+    // local dev, routes open exactly as before.
+    let provider_secret = std.sys.Env.var("STANDBY_PROVIDER_SECRET") ?? ""
     let stripe_secret = std.sys.Env.var("STANDBY_STRIPE_WEBHOOK_SECRET") ?? ""
     let stripe_product_raw = std.sys.Env.var("STANDBY_STRIPE_DEPOSIT_PRODUCT") ?? ""
     let stripe_product = if stripe_product_raw.len() > 0 { stripe_product_raw } else { "prod_Vv1006Q5ezbk8u".clone() }
@@ -1494,6 +1702,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
     // Provider job leases (TRD §2.2): runtime-only config on the store.
     let lease_secs = env_u64("STANDBY_LEASE_SECS", DEFAULT_LEASE_SECS)
     gw.lease_ns = lease_secs * 1000000000
+    // Result retention (TRD §6): how long a completed job's result text
+    // stays available for reattach before it is pruned. 0 = drop at
+    // completion. Runtime-only config, like the lease.
+    let result_ttl_secs = env_u64("STANDBY_RESULT_TTL_SECS", DEFAULT_RESULT_TTL_SECS)
+    gw.result_ttl_ns = result_ttl_secs * 1000000000
     let persist = Persist.new(move loaded.pg, loaded.seq, snap_every)
     std.sys.Stdio.eprintln("standby gateway (Blood, async reactor) listening on 127.0.0.1:${port}")
     if loaded.found {
@@ -1504,13 +1717,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
     if admin_token.len() == 0 {
         std.sys.Stdio.eprintln("admin surface disabled (STANDBY_ADMIN_TOKEN is not set)")
     }
+    if provider_secret.len() > 0 {
+        std.sys.Stdio.eprintln("provider routes authenticated (STANDBY_PROVIDER_SECRET is set)")
+    } else {
+        std.sys.Stdio.eprintln("WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only")
+    }
     if stripe_secret.len() > 0 {
         std.sys.Stdio.eprintln("stripe webhook enabled: POST /webhooks/stripe provisions for product ${stripe_product}")
     } else {
         std.sys.Stdio.eprintln("stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)")
     }
     try {
-        serve(port, move gw, move persist, admin_token, stripe_secret, stripe_product, data_dir, move providers, public_url, portal_dir, hold_secs * 1000000000, keepalive_secs * 1000000000, tick_secs * 1000000000)?
+        serve(port, move gw, move persist, admin_token, provider_secret, stripe_secret, stripe_product, data_dir, move providers, public_url, portal_dir, hold_secs * 1000000000, keepalive_secs * 1000000000, tick_secs * 1000000000)?
         0
     } catch {
         _ => 1,
@@ -1540,4 +1758,27 @@ test "fingerprint: FNV-1a-64 known answers (independent implementation)" {
     let long_text = long.to_str() ?? ""
     assert long_text.len() == 515
     assert fingerprint(long_text) == "8eedbfe108543f51"
+}
+
+test "chat serialization: the full messages array survives, in order" {
+    // Fix C regression: the pre-fix handler kept only the first
+    // "content" field in the body. A 4-message conversation must
+    // serialize to the canonical form with every turn in order.
+    let body = "{\"model\": \"deepseek-flash\", \"messages\": [{\"role\": \"system\", \"content\": \"be terse\"}, {\"role\": \"user\", \"content\": \"hi\"}, {\"role\": \"assistant\", \"content\": \"hello\"}, {\"role\": \"user\", \"content\": \"again\"}], \"max_tokens\": 50}"
+    let expect = "[{\"role\": \"system\", \"content\": \"be terse\"}, {\"role\": \"user\", \"content\": \"hi\"}, {\"role\": \"assistant\", \"content\": \"hello\"}, {\"role\": \"user\", \"content\": \"again\"}]"
+    assert extract_messages(body) == expect
+    // single message: the old single-content path's input, unchanged
+    let one = "{\"messages\": [{\"role\": \"user\", \"content\": \"hello world\"}]}"
+    assert extract_messages(one) == "[{\"role\": \"user\", \"content\": \"hello world\"}]"
+    // escapes are decoded then re-encoded canonically (byte-faithful
+    // content: quote, newline and tab survive the round trip)
+    let esc = "{\"messages\": [{\"role\": \"user\", \"content\": \"say \\\"hi\\\"\\nnow\\tplease\"}]}"
+    assert extract_messages(esc) == "[{\"role\": \"user\", \"content\": \"say \\\"hi\\\"\\nnow\\tplease\"}]"
+    // a message with no string content serializes empty, and the
+    // NEXT message's content is not stolen for it
+    let gap = "{\"messages\": [{\"role\": \"assistant\"}, {\"role\": \"user\", \"content\": \"mine\"}]}"
+    assert extract_messages(gap) == "[{\"role\": \"assistant\", \"content\": \"\"}, {\"role\": \"user\", \"content\": \"mine\"}]"
+    // no messages array at all: caller falls back
+    assert extract_messages("{\"prompt\": \"plain\"}") == ""
+    assert extract_messages("{\"messages\": []}") == ""
 }
