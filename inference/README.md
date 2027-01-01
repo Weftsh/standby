@@ -70,23 +70,26 @@ scope):
    this agent reports cached tokens per job in its own structured log
    (`job_complete` lines) and as cumulative aggregates in heartbeat
    telemetry — visible, auditable, just not yet gateway-ingested.
-3. **CRITICAL gateway crash: chat completions without an
-   `Idempotency-Key` header kill the gateway.** Found by this
-   component's e2e check (phase b) on 2027-01-01. When the header is
-   absent, the gateway computes a request fingerprint
-   (`fingerprint()` in `gateway/main.blood`) — an FNV-1a hash whose
-   multiply must wrap, but Blood traps on integer overflow:
-   `blood trap: integer_overflow in standby_gateway.fingerprint at
-   main.blood:239`, and the whole reactor dies on a single ordinary
-   request. Stock OpenAI clients do not send `Idempotency-Key`, so as
-   shipped, the first real customer request would take the gateway
-   down. (The gateway smoke missed it because every smoke chat call
-   sends an explicit key.) The fix is gateway-side and small: make
-   the multiply wrapping. The same function's offset-basis constant
-   also looks mistyped — `1469598103934665603` vs FNV-1a-64's
-   `14695981039346656037` — harmless for a fingerprint, worth fixing
-   in the same pass. Until then, this repo's e2e client sends an
-   explicit `Idempotency-Key` on chat calls and says so in a comment.
+3. **Gateway crash on chat completions without an `Idempotency-Key`
+   header — FOUND by this component's e2e check (phase b) on
+   2027-01-01, FIXED the same day on main (feat/gateway-hardening).**
+   When the header was absent, the gateway computed a request
+   fingerprint (`fingerprint()` in `gateway/main.blood`) — an FNV-1a
+   hash whose multiply must wrap, but Blood traps on integer
+   overflow, and the whole reactor died on a single ordinary request.
+   Stock OpenAI clients do not send `Idempotency-Key`, so the first
+   real customer request would have taken the gateway down. (The
+   gateway smoke missed it because every smoke chat call sent an
+   explicit key.) The fix: `@overflow(wrap)` on `fingerprint()` and
+   the offset-basis constant corrected to FNV-1a-64's
+   `14695981039346656037`; regression coverage is gateway unit tests
+   pinning independent FNV-1a vectors plus smoke phase 26 (no-key
+   streaming + non-streaming completions and fingerprint reattach).
+   The same hardening pass added provider lease expiry (TRD §2.2 —
+   protocol note 2 above) and the advisory `cached_tokens` field on
+   `/complete` (TRD §4.4 — protocol note 4 above). This repo's e2e
+   client still sends an explicit `Idempotency-Key` on chat calls,
+   now as a belt-and-braces choice rather than a workaround.
 
 ## Configuration
 
