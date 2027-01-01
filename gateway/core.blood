@@ -13,7 +13,8 @@ namespace standby_gateway
 
 pub struct Queue {
     id: str,
-    api_key: str, // stub identity for milestone 1: the key IS the credential
+    key_hash: str, // hex BLAKE2b-512 of the API key; the key itself is never stored
+    revoked: bool, // a revoked key no longer resolves to this queue
     score: f64, // priority score 0..100 (TRD §2.4)
     served: f64, // list $ served this month, gateway-metered only
     budget: f64, // B, the solvent served-value budget (TRD §2.5)
@@ -115,15 +116,24 @@ pub fn store_maint_rate() -> f64 {
     (MAINT_FRACTION * NET_PER_QUEUE / MAINT_WORST_RATIO) / MONTH_HOURS
 }
 
-pub fn store_add_queue(mut s: Store, id: str, api_key: str) -> u64 {
+pub fn store_add_queue(mut s: Store, id: str, key_hash: str) -> u64 {
+    store_add_queue_full(mut s, id, key_hash, store_budget(s.ratio), store_maint_rate())
+}
+
+// Create a queue with explicit budget/maintenance parameters. Event
+// replay and snapshot loading use this so a restored queue's numbers
+// are bit-identical to the live ones, independent of the ratio the
+// process happened to boot with.
+pub fn store_add_queue_full(mut s: Store, id: str, key_hash: str, budget: f64, maint_rate: f64) -> u64 {
     let idx = s.queues.len()
-    let rate = store_maint_rate()
+    let rate = maint_rate
     s.queues.push(Queue {
         id: id.clone(),
-        api_key: api_key.clone(),
+        key_hash: key_hash.clone(),
+        revoked: false,
         score: SCORE_MAX,
         served: 0.0,
-        budget: store_budget(s.ratio),
+        budget: budget,
         maint_rate: rate,
         maint_bucket: rate, // one hour of maintenance available immediately
         tick_served: 0.0,
@@ -148,13 +158,24 @@ pub fn store_queue_index(s: Store, id: str) -> u64 {
     std.u64.MAX
 }
 
-pub fn store_queue_by_key(s: Store, api_key: str) -> u64 {
+pub fn store_queue_by_key(s: Store, key_hash: str) -> u64 {
     for i in 0..s.queues.len() {
-        if s.queues[i].api_key == api_key {
+        if s.queues[i].key_hash == key_hash && !s.queues[i].revoked {
             return i
         }
     }
     std.u64.MAX
+}
+
+// Revoke a queue's API key: the hash stays on record (audit + replay)
+// but no longer resolves. Returns false when no such queue exists.
+pub fn store_revoke_queue(mut s: Store, queue_id: str) -> bool {
+    let qi = store_queue_index(s, queue_id)
+    if qi == std.u64.MAX {
+        return false
+    }
+    s.queues[qi].revoked = true
+    true
 }
 
 pub fn store_job_index(s: Store, job_id: u64) -> u64 {
@@ -420,6 +441,65 @@ pub fn store_complete(mut s: Store, job_id: u64, reported_tokens: u64) -> bool {
     true
 }
 
+// ---------- persistence replay & recovery (milestone 2) ----------
+
+// Replay one recorded pull: lease a specific job to a provider,
+// mirroring store_pull's bookkeeping (maintenance-tranche deduction
+// included) without re-running the scheduler. Replay state is identical
+// to live state at this point in the log, so the tranche decision is
+// too. Returns false if the job is not queued (log inconsistency).
+pub fn store_replay_pull(mut s: Store, job_id: u64, provider_id: str) -> bool {
+    let ji = store_job_index(s, job_id)
+    if ji == std.u64.MAX || s.jobs[ji].state != JOB_QUEUED {
+        return false
+    }
+    let qi = store_queue_index(s, s.jobs[ji].queue_id)
+    if qi == std.u64.MAX {
+        return false
+    }
+    if store_tranche(s, qi, s.jobs[ji]) == 1 {
+        s.queues[qi].maint_bucket -= model_value(s.jobs[ji].model, s.jobs[ji].max_tokens)
+    }
+    s.jobs[ji].state = JOB_RUNNING
+    s.jobs[ji].provider_id = provider_id.clone()
+    s.queues[qi].in_flight += 1
+    true
+}
+
+// Replay one recorded completion: the event carries the gateway-counted
+// totals and the accumulated result (chunks are transient and are never
+// logged), so set them on the running job and run the normal completion
+// bookkeeping — the ledger entry is produced exactly once, here.
+pub fn store_replay_complete(mut s: Store, job_id: u64, got_tokens: u64, result: str, reported_tokens: u64) -> bool {
+    let ji = store_job_index(s, job_id)
+    if ji == std.u64.MAX || s.jobs[ji].state != JOB_RUNNING {
+        return false
+    }
+    s.jobs[ji].got_tokens = got_tokens
+    s.jobs[ji].result = result.clone()
+    store_complete(mut s, job_id, reported_tokens)
+}
+
+// Crash recovery, run once after load/replay: a job that was RUNNING
+// when the process died goes back to QUEUED with its partial metering
+// discarded (chunks were never persisted, so a re-run counts cleanly
+// from zero). It can never be double-charged: the ledger entry is
+// written only by completion, and this job never completed.
+pub fn store_recover(mut s: Store) {
+    for ji in 0..s.jobs.len() {
+        if s.jobs[ji].state == JOB_RUNNING {
+            s.jobs[ji].state = JOB_QUEUED
+            s.jobs[ji].provider_id = ""
+            s.jobs[ji].got_tokens = 0
+            s.jobs[ji].reported_tokens = 0
+            s.jobs[ji].result = ""
+        }
+    }
+    for qi in 0..s.queues.len() {
+        s.queues[qi].in_flight = 0
+    }
+}
+
 // ---------- heartbeats (TRD §3.2) ----------
 
 pub fn store_heartbeat(mut s: Store, provider_id: str, models: str, now_ns: u64) {
@@ -489,7 +569,7 @@ fn run_one(mut s: Store, tokens: u64) -> u64 {
 
 test "solvency: a flooding queue can never cost more than 95% of net" {
     let s = Store.new(DEFAULT_RATIO)
-    let _ = store_add_queue(mut s, "flood", "k-flood")
+    let _ = store_add_queue(mut s, "flood", "h-flood")
     // 200 virtual hours of maximal demand: huge Kimi jobs (the expensive
     // mix from the §13.5 attack scenario), refilled every hour.
     for _t in 0..200 {
@@ -543,7 +623,7 @@ test "maintenance gate: an oversized job can never dispatch past budget" {
     // the WHOLE job, so oversized jobs stall at B while small jobs still
     // trickle through maintenance. Both halves are pinned here.
     let s = Store.new(DEFAULT_RATIO)
-    let _ = store_add_queue(mut s, "q", "k-q")
+    let _ = store_add_queue(mut s, "q", "h-q")
     for _n in 0..250 {
         let _ = store_submit(mut s, "q", "kimi-pro", "big", 200000, "")
     }
@@ -568,8 +648,8 @@ test "maintenance gate: an oversized job can never dispatch past budget" {
 
 test "floor fairness: light queue behind a heavy queue gets floor service" {
     let s = Store.new(DEFAULT_RATIO)
-    let _ = store_add_queue(mut s, "heavy", "k-heavy")
-    let _ = store_add_queue(mut s, "light", "k-light")
+    let _ = store_add_queue(mut s, "heavy", "h-heavy")
+    let _ = store_add_queue(mut s, "light", "h-light")
     for _n in 0..5 {
         let _ = store_submit(mut s, "heavy", "deepseek-flash", "bulk", 1000, "")
     }
@@ -587,7 +667,7 @@ test "floor fairness: light queue behind a heavy queue gets floor service" {
 
 test "metering: a provider that over-reports tokens cannot move the ledger" {
     let s = Store.new(DEFAULT_RATIO)
-    let _ = store_add_queue(mut s, "q", "k-q")
+    let _ = store_add_queue(mut s, "q", "h-q")
     let id = store_submit(mut s, "q", "deepseek-flash", "hi", 100, "")
     let pulled = store_pull(mut s, "liar", all_models())
     assert pulled == id
@@ -607,8 +687,8 @@ test "metering: a provider that over-reports tokens cannot move the ledger" {
 
 test "reattach: same idempotency key lands on the same job" {
     let s = Store.new(DEFAULT_RATIO)
-    let _ = store_add_queue(mut s, "q", "k-q")
-    let _ = store_add_queue(mut s, "other", "k-other")
+    let _ = store_add_queue(mut s, "q", "h-q")
+    let _ = store_add_queue(mut s, "other", "h-other")
     let a = store_submit(mut s, "q", "deepseek-flash", "prompt", 50, "key-1")
     let b = store_submit(mut s, "q", "deepseek-flash", "prompt", 50, "key-1")
     assert a == b
@@ -622,9 +702,55 @@ test "reattach: same idempotency key lands on the same job" {
     assert s.jobs.len() == 3
 }
 
+test "auth: key hash is BLAKE2b-512 (known answer, not a homebrew hash)" {
+    // Published BLAKE2b-512 test vector for "abc". If the stored form of
+    // an API key ever stops being a real cryptographic hash of the key,
+    // this fails.
+    assert hash_api_key("abc") == "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+}
+
+test "auth: only the key hash is stored, and revocation sticks" {
+    let s = Store.new(DEFAULT_RATIO)
+    let h = hash_api_key("sk-standby-secret")
+    let qi = store_add_queue(mut s, "q", h)
+    // the store holds the hash, never the key itself
+    assert s.queues[qi].key_hash == h
+    assert s.queues[qi].key_hash != "sk-standby-secret"
+    // the right key resolves; a different key does not
+    assert store_queue_by_key(s, h) == qi
+    assert store_queue_by_key(s, hash_api_key("sk-standby-other")) == std.u64.MAX
+    // after revocation the same key stops resolving
+    assert store_revoke_queue(mut s, "q")
+    assert store_queue_by_key(s, h) == std.u64.MAX
+    assert !store_revoke_queue(mut s, "no-such-queue")
+}
+
+test "recovery: a running job requeues clean and completes exactly once" {
+    let s = Store.new(DEFAULT_RATIO)
+    let _ = store_add_queue(mut s, "q", "h-q")
+    let id = store_submit(mut s, "q", "deepseek-flash", "hi", 100, "")
+    let pulled = store_pull(mut s, "test-provider", all_models())
+    assert pulled == id
+    // partial in-flight metering exists at the moment of the "crash"
+    let _ = store_chunk(mut s, id, "partial words streamed")
+    store_recover(mut s)
+    let ji = store_job_index(s, id)
+    assert s.jobs[ji].state == JOB_QUEUED
+    assert s.jobs[ji].got_tokens == 0 // partial metering discarded
+    assert s.jobs[ji].result == ""
+    assert s.queues[0].in_flight == 0
+    assert s.ledger.len() == 0 // never charged for the killed attempt
+    // the re-run completes and is charged exactly once
+    let done = run_one(mut s, 10)
+    assert done == id
+    assert s.ledger.len() == 1
+    assert s.ledger[0].tokens == 10
+    assert store_queue_served(s, "q") == model_value("deepseek-flash", 10)
+}
+
 test "controller: score burns with served value and regenerates with rest" {
     let s = Store.new(DEFAULT_RATIO)
-    let qi = store_add_queue(mut s, "q", "k-q")
+    let qi = store_add_queue(mut s, "q", "h-q")
     let _ = store_submit(mut s, "q", "deepseek-flash", "x", 10000, "")
     let _ = run_one(mut s, 10000)
     let v = model_value("deepseek-flash", 10000)

@@ -48,3 +48,24 @@ pub fn model_known(name: str) -> bool {
 pub fn model_value(name: str, tokens: u64) -> f64 {
     tokens.to_f64() * model_price(name) / 1000000.0
 }
+
+// ---------- API key hashing (milestone 2) ----------
+
+// Hex-encode raw bytes (lowercase).
+pub fn hex_encode(data: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2)
+    for i in 0..data.len() {
+        let b = data[i]
+        out.push_byte(digits.byte((b >> 4).to_u64()))
+        out.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+// The only form of an API key the gateway ever stores: hex BLAKE2b-512
+// of the key text. The plaintext key exists only in the provisioning
+// response, shown once, and in the client's own hands.
+pub fn hash_api_key(key: str) -> str {
+    hex_encode(std.crypto.blake2b_512(key))
+}
