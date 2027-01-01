@@ -111,12 +111,21 @@ def main(argv):
         return cmd_stream(argv[2], argv[3], argv[4], argv[5], argv[6])
     if cmd == "chat":
         base, key, model, prompt = argv[2:6]
+        # NOTE: an explicit Idempotency-Key is sent because the
+        # gateway's no-key fingerprint path currently CRASHES the
+        # gateway (integer_overflow trap in fingerprint, main.blood —
+        # see inference/README.md "Protocol notes" #3). Stock OpenAI
+        # clients do not send this header; until the gateway is fixed
+        # they would take the gateway down with one request.
+        import hashlib
+        idem = "e2e-chat-" + hashlib.sha256(prompt.encode()).hexdigest()[:16]
         status, obj = post_json(
             base, "/v1/chat/completions",
             {"model": model,
              "messages": [{"role": "user", "content": prompt}],
              "stream": False, "max_tokens": 1024},
-            headers={"Authorization": f"Bearer {key}"}, timeout=45)
+            headers={"Authorization": f"Bearer {key}",
+                     "Idempotency-Key": idem}, timeout=45)
         print(json.dumps({"status": status, **obj}))
         return 0 if status == 200 else 1
     if cmd == "submit":

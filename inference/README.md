@@ -70,6 +70,23 @@ scope):
    this agent reports cached tokens per job in its own structured log
    (`job_complete` lines) and as cumulative aggregates in heartbeat
    telemetry — visible, auditable, just not yet gateway-ingested.
+3. **CRITICAL gateway crash: chat completions without an
+   `Idempotency-Key` header kill the gateway.** Found by this
+   component's e2e check (phase b) on 2027-01-01. When the header is
+   absent, the gateway computes a request fingerprint
+   (`fingerprint()` in `gateway/main.blood`) — an FNV-1a hash whose
+   multiply must wrap, but Blood traps on integer overflow:
+   `blood trap: integer_overflow in standby_gateway.fingerprint at
+   main.blood:239`, and the whole reactor dies on a single ordinary
+   request. Stock OpenAI clients do not send `Idempotency-Key`, so as
+   shipped, the first real customer request would take the gateway
+   down. (The gateway smoke missed it because every smoke chat call
+   sends an explicit key.) The fix is gateway-side and small: make
+   the multiply wrapping. The same function's offset-basis constant
+   also looks mistyped — `1469598103934665603` vs FNV-1a-64's
+   `14695981039346656037` — harmless for a fingerprint, worth fixing
+   in the same pass. Until then, this repo's e2e client sends an
+   explicit `Idempotency-Key` on chat calls and says so in a comment.
 
 ## Configuration
 

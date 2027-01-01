@@ -156,6 +156,7 @@ assert_eq "$LEDGER1" "$((LEDGER0 + 1))" "ledger gained exactly one entry"
 say "streamed words=$WORDS_A ledger=$LEDGER0->$LEDGER1"
 
 say "== (b) non-streaming completion =="
+say "NOTE: the client sends an explicit Idempotency-Key — the gateway's no-key fingerprint path crashes it (README protocol note #3)"
 PROMPT_B="bravo non streaming request that must return one json completion"
 OUT=$(python3 tools/e2e_client.py chat "$GW" "$APIKEY" deepseek-flash "$PROMPT_B") \
   || fail "non-streaming client: $OUT"

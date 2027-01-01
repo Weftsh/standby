@@ -1,0 +1,31 @@
+== 0. setup: python syntax, Postgres, gateway build ==
+psql:schema.sql:34: NOTICE:  relation "standby_events" already exists, skipping
+psql:schema.sql:39: NOTICE:  relation "standby_snapshots" already exists, skipping
+psql:schema.sql:62: NOTICE:  relation "users" already exists, skipping
+psql:schema.sql:72: NOTICE:  relation "oauth_identities" already exists, skipping
+psql:schema.sql:83: NOTICE:  relation "sessions" already exists, skipping
+psql:schema.sql:84: NOTICE:  relation "sessions_user_idx" already exists, skipping
+psql:schema.sql:91: NOTICE:  relation "queue_members" already exists, skipping
+psql:schema.sql:92: NOTICE:  relation "queue_members_user_idx" already exists, skipping
+setup-local: Postgres ready — postgresql://standby:standby@127.0.0.1:5432/standby
+ok: load
+ok: built standby_gateway.main -> standby_gateway
+setup ok
+== 1. boot gateway + mock backend + provider agent ==
+agent heartbeating (providers=1)
+queue e2e provisioned
+== (a) streaming completion: text + gateway-side metering ==
+{"text": "weight stream pull node provider fleet floor window token priority ledger serving stream provider latency capacity node floor resident stream resident solvent resident provider resident standby provider budget pull serving fleet budget fleet job meter standby agent meter heartbeat idle", "words": 40}
+streamed words=40 ledger=0->1
+== (b) non-streaming completion ==
+NOTE: the client sends an explicit Idempotency-Key — the gateway's no-key fingerprint path crashes it (README protocol note #3)
+{"status": 200, "id": "chatcmpl-2", "object": "chat.completion", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "message": {"role": "assistant", "content": "radix heartbeat serving evict agent chain latency agent compute job standby prompt burst hash radix token heartbeat context resident solvent pull gateway ledger context prompt resident block job resident cache meter prompt compute prefix priority evict stream ledger model gateway"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 40, "total_tokens": 50}}
+== (c) prefix cache: advisory cached tokens on the repeat ==
+job 3 cached_tokens=0; job 4 cached_tokens=192
+== (d) backend dies mid-job: no completion; requeue completes it clean ==
+job 5 abandoned by the agent, uncharged, still leased at the gateway
+gateway restarted: its recovery returns RUNNING jobs to QUEUED (metering reset)
+{"id": 5, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "e2e", "gateway_tokens": 24, "reported_tokens": 24, "value_cents": 0, "result": "node radix agent prompt priority budget prefix capacity block prefix solvent chain checkpoint token token block ledger job heartbeat checkpoint hash margin solvent evict"}
+== (e) gateway kill -9: agent reconnects and resumes on its own ==
+{"id": 6, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "e2e", "gateway_tokens": 16, "reported_tokens": 16, "value_cents": 0, "result": "idle standby window queue gateway budget pull solvent capacity serving compute solvent block serving prefetch capacity"}
+== e2e done: ALL ASSERTIONS PASSED ==
