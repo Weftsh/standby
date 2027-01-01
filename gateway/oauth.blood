@@ -301,7 +301,7 @@ pub fn oauth_session_index(s: Store, token_hash: str) -> u64 {
     std.u64.MAX
 }
 
-fn oauth_session_index_by_id(s: Store, session_id: u64) -> u64 {
+pub fn oauth_session_index_by_id(s: Store, session_id: u64) -> u64 {
     for i in 0..s.sessions.len() {
         if s.sessions[i].id == session_id {
             return i
@@ -471,6 +471,30 @@ pub fn oauth_check_session(mut s: Store, token: str, now_ns: u64) -> SessionResu
         events.push(ev_session_touch_body(sess_id, now_ns + SESSION_TTL_NS, now_ns))
     }
     SessionResult { user_id: sess_user, events: events }
+}
+
+// The id of the session a token belongs to (the portal's "current"
+// marker), or std.u64.MAX when the token has no session row.
+pub fn oauth_session_id_for_token(s: Store, token: str) -> u64 {
+    if token.len() == 0 {
+        return std.u64.MAX
+    }
+    let si = oauth_session_index(s, hash_api_key(token))
+    if si == std.u64.MAX {
+        return std.u64.MAX
+    }
+    s.sessions[si].id
+}
+
+// Revoke a session by id (portal settings: "revoke my other
+// session"). The caller authorizes ownership; this only mutates.
+// Returns the event body to persist, or "" if no such session.
+pub fn oauth_revoke_session_by_id(mut s: Store, session_id: u64) -> str {
+    if oauth_session_index_by_id(s, session_id) == std.u64.MAX {
+        return ""
+    }
+    oauth_apply_session_end(mut s, session_id)
+    ev_session_end_body(session_id)
 }
 
 // Revoke the session a token belongs to (logout). Returns the event

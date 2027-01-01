@@ -26,51 +26,83 @@ customer ──> gateway (Blood) ──pull protocol──> provider_agent.py �
 
 | Call | Shape |
 |---|---|
-| `POST /internal/heartbeat` | `{provider_id, models[], telemetry{...}}` every 5s (TRD §3.1: active requests, local queue depth, delivered tok/s EWMA, resident models, backend cache stats when exposed). Advisory — used for dashboards/anomaly detection, never routing truth (§3.2). The gateway currently stores the body opaquely. |
-| `POST /internal/pull` | `{provider_id, models[]}` → `200 {job_id, model, queue, prompt, max_tokens}` or `204` when nothing is dispatchable. |
+| `POST /internal/heartbeat` | `{provider_id, models[], telemetry{...}}` every 5s (TRD §3.1: active requests, local queue depth, delivered tok/s EWMA, resident models, backend cache stats when exposed). Advisory — used for dashboards/anomaly detection, never routing truth (§3.2). The gateway currently stores the body opaquely. All `/internal/*` calls require the `X-Provider-Secret` header when the gateway has `STANDBY_PROVIDER_SECRET` configured (Fix E). |
+| `POST /internal/pull` | `{provider_id, models[]}` → `200 {job_id, model, queue, prompt, max_tokens}` or `204` when nothing is dispatchable. Pulling grants a lease (30s default, extended by chunks/heartbeats). |
 | `POST /internal/jobs/{id}/chunk` | `{text}` per streamed chunk → `{counted_total}`. **The gateway counts tokens itself** from this stream (TRD §2.6); that count is the only one that reaches the ledger. |
-| `POST /internal/jobs/{id}/complete` | `{reported_tokens}` — the backend's completion-token count. Advisory/fraud-signal only; a wild mismatch against the gateway count degrades trust, it never changes billing. |
-| `GET /internal/metrics` | Gateway snapshot (queues, jobs, ledger entries, providers). |
+| `POST /internal/jobs/{id}/complete` | `{reported_tokens, cached_tokens}` — the backend's completion-token count and its KV-cache-hit input count. Both advisory: the gateway caps `cached_tokens` at the job's gateway-counted prompt tokens and prices the capped count at 0.1× list (Fix D); `reported_tokens` is a fraud signal only. Neither changes the gateway-counted metering. |
+| `GET /internal/metrics` | Gateway snapshot (queues, jobs, ledger entries, providers, cached-token totals). |
 
-**Job payload note:** the gateway currently flattens a client request to
-a single `prompt` string (its chat handler takes the request's `prompt`
-field, else the first `content` in the body). The agent therefore sends
-the backend exactly one user message whose content is that prompt,
-**byte-for-byte**: no system prompt injected, no re-templating, no
-reordering. That discipline is §4.4's — the backend's prefix cache keys
-on byte-stable prompts, and mutating them would silently zero the hit
-rate that Phase 0 economics rest on.
+**Job payload note:** for chat completions the gateway serializes the
+client's FULL messages array (Fix C) into the job's `prompt` field —
+`[{"role": ..., "content": ...}, ...]`, byte-faithful and in order;
+async `/v1/jobs` submissions carry a raw prompt string there instead.
+The agent forwards a serialized array to the backend **as** the
+messages array, and a raw prompt as one user message: no system
+prompt injected, no re-templating, no reordering. That discipline is
+§4.4's — the backend's prefix cache keys on byte-stable prompts, and
+mutating them would silently zero the hit rate that Phase 0 economics
+rest on.
 
 **Failure semantics:**
 - Backend dies mid-job → the agent stops, never completes. Partial
-  chunks already forwarded are the gateway's problem to discard, and it
-  does — on recovery (below).
+  chunks already forwarded are discarded by the gateway: the job's
+  lease expires and it returns to QUEUED uncharged — or, if the
+  gateway restarts first, ZDR recovery FAILS it uncharged (protocol
+  note 3). The client resubmits as a fresh job.
 - Gateway unreachable mid-job → the agent abandons the job cleanly and
   keeps heartbeating/reconnecting; one bad job never kills the loop.
 - Graceful drain: SIGTERM/SIGINT stops pulling, finishes in-flight
   jobs, and heartbeats `draining: true` (TRD §3.1) before exiting.
 
-## Protocol notes — gaps found while building this (2027-01-01)
+## Protocol notes — gaps found while building this, and their resolutions
 
-Reported, not patched (gateway changes are out of this component's
-scope):
+Originally reported 2027-01-01 (gateway changes were out of this
+component's scope); all three were fixed gateway-side the same day,
+and fix pass 1 changed two more pieces of protocol reality. Current
+state:
 
-1. **No lease expiry in the gateway yet.** TRD §2.2/§3 specifies a 30s
-   lease, heartbeat-extended, whose expiry returns a job to QUEUED.
-   The implemented gateway has no lease timer: a job leased by a
-   provider that vanishes stays RUNNING until the gateway restarts, at
-   which point its recovery pass (`store_recover`) returns RUNNING jobs
-   to QUEUED with partial metering discarded. Consequence for this
-   service: a backend crash strands its in-flight job until the next
-   gateway restart. The e2e check (phase d) exercises exactly that
-   path. A lease timer in the gateway is the fix when it becomes one.
-2. **No per-job cached-token field.** TRD §4.4 has providers "report
-   cached-token counts per job", but `/internal/jobs/{id}/complete`
-   accepts only `reported_tokens`. Until the gateway grows the field,
-   this agent reports cached tokens per job in its own structured log
-   (`job_complete` lines) and as cumulative aggregates in heartbeat
-   telemetry — visible, auditable, just not yet gateway-ingested.
-3. **Gateway crash on chat completions without an `Idempotency-Key`
+1. **Leases exist (gateway hardening).** A pulled job carries a 30s
+   lease by default (`STANDBY_LEASE_SECS`), extended by chunk posts
+   and by heartbeats from the lease holder. On expiry the job returns
+   to QUEUED with partial metering discarded — a vanished provider's
+   job is reclaimed without a gateway restart (gateway smoke phases
+   27–28). This agent's obligation is unchanged: keep heartbeating
+   and streaming, or lose the job.
+2. **`cached_tokens` is a first-class field on `/complete`
+   (hardening + fix pass 1 Fix D).** The gateway caps the advisory
+   claim at the job's gateway-counted prompt_tokens and prices the
+   capped count at 0.1× list in the job's weighted value; totals are
+   exposed in `/internal/metrics` (`cached_tokens_total`,
+   `cached_tokens_by_queue`). This agent sends the backend's
+   cache-usage figure on every completion (0 when the backend
+   reported none) — integration 2 caught it logging the number
+   without sending it; e2e phase (c) now asserts the gateway-side
+   total too.
+3. **Recovery FAILS unfinished jobs — by design (fix pass 1, ZDR).**
+   Prompts and results are never persisted (events/snapshots carry
+   hashes + counts only), so after a gateway restart any job that was
+   not DONE is marked FAILED and charged nothing; reattaching to a
+   completed job whose result TTL has passed returns 410. The client
+   retries as a fresh submission. E2E phase (d) asserts exactly this:
+   backend death → abandon → gateway restart → job `failed`,
+   uncharged → fresh resubmission completes, charged once.
+4. **Chat jobs carry the full conversation (fix pass 1, Fix C).**
+   The pull payload's `prompt` field holds the gateway's canonical
+   serialization of the client's whole messages array for chat
+   completions (`[{"role": ..., "content": ...}, ...]`), or a raw
+   prompt string for async submissions. This agent forwards a
+   serialized array to the backend AS the messages array
+   (`job_messages` in provider_agent.py) — wrapping it in a single
+   user message again broke e2e phase (a) on the first merged run;
+   a unit check in check.sh phase 0 pins the behavior.
+5. **`/internal/*` is secret-gated when configured (fix pass 1,
+   Fix E).** With `STANDBY_PROVIDER_SECRET` set on the gateway,
+   heartbeat/pull/chunk/complete/metrics all require the
+   `X-Provider-Secret` header. This agent sends it from its own
+   `STANDBY_PROVIDER_SECRET` env var on every gateway call
+   (`gateway_call` is the single choke point). The e2e runs fully
+   gated, so a header regression fails phase 1.
+6. **Gateway crash on chat completions without an `Idempotency-Key`
    header — FOUND by this component's e2e check (phase b) on
    2027-01-01, FIXED the same day on main (feat/gateway-hardening).**
    When the header was absent, the gateway computed a request
@@ -86,8 +118,8 @@ scope):
    pinning independent FNV-1a vectors plus smoke phase 26 (no-key
    streaming + non-streaming completions and fingerprint reattach).
    The same hardening pass added provider lease expiry (TRD §2.2 —
-   protocol note 2 above) and the advisory `cached_tokens` field on
-   `/complete` (TRD §4.4 — protocol note 4 above). This repo's e2e
+   protocol note 1 above) and the advisory `cached_tokens` field on
+   `/complete` (TRD §4.4 — protocol note 2 above). This repo's e2e
    client still sends an explicit `Idempotency-Key` on chat calls,
    now as a belt-and-braces choice rather than a workaround.
 
@@ -99,6 +131,7 @@ scope):
 | `STANDBY_BACKEND_URL` | `http://127.0.0.1:30000/v1` | Local backend's OpenAI-compatible base. |
 | `STANDBY_PROVIDER_ID` | `provider-0` | Identity in heartbeats/pulls. |
 | `STANDBY_MODEL_MAP` | `{"deepseek-flash": "deepseek-v4.1-flash-1214"}` | JSON: gateway model name → backend model id. Launch hero is DeepSeek V4.1 Flash (TRD §9: one hero model on the single launch GPU). |
+| `STANDBY_PROVIDER_SECRET` | _(unset)_ | Shared secret for the gateway's `/internal/*` gate (Fix E): sent as `X-Provider-Secret` on every gateway call when set. Must match the gateway's value. |
 | `STANDBY_HEARTBEAT_SECS` | `5` | Heartbeat interval (TRD §3.1). |
 | `STANDBY_MAX_CONCURRENCY` | `2` | Local admission slots; the agent pulls only into a free slot. |
 | `STANDBY_POLL_SECS` | `0.5` | Idle delay between empty pulls. |
@@ -116,13 +149,15 @@ agent, then asserts end-to-end over real HTTP:
 - **(b)** a non-streaming completion completes, content equal, and
   `usage.completion_tokens` equals the gateway's own word count;
 - **(c)** two jobs sharing a 200-token prefix: the first reports
-  `cached_tokens: 0`, the second reports the shared prefix as cached
-  (advisory telemetry from the agent's log);
+  `cached_tokens: 0`, the second reports the shared prefix as cached —
+  asserted in the agent's log AND in the gateway's
+  `cached_tokens_total` (the claim is sent on `/complete`);
 - **(d)** the mock backend is killed mid-job (real process death): the
   agent abandons the job, no ledger entry appears, the job stays
-  leased; after backend restart + gateway restart (recovery requeue)
-  it completes with exactly the clean re-run's token count — partial
-  metering provably discarded;
+  leased; after backend restart + gateway restart, ZDR recovery has
+  FAILED the job (uncharged, zero value), and a fresh resubmission
+  completes with exactly the clean run's token count — exactly one
+  ledger entry across the whole sequence;
 - **(e)** the gateway is killed `-9` and restarted: the agent
   reconnects by itself and a fresh job completes.
 

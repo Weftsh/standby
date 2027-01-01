@@ -14,6 +14,11 @@ docs/             product + technical specs
                     reference code samples the gateway is ported from)
   PHASE0-MODEL.md   Phase 0 cost model and solvency math
   VALIDATION-PLAN.md  demand-validation plan (deposit gate, ad test)
+  PRD-CONFORMANCE.md  the 2027-01-01 audit: 96 PRD/TRD requirements
+                    scored against the implementation, gaps ranked;
+                    fix pass 1 + the portal wiring closed the top
+                    launch-blockers (see its ranked list for what
+                    remains)
 db/               Postgres, the database of record
   schema.sql        canonical schema (ADDITIVE: append new sections,
                     never rewrite history — see the file's header).
@@ -38,6 +43,10 @@ gateway/          the Standby gateway app (Blood)
   oauth.blood       OAuth 2.0 login core (auth code + PKCE): providers,
                     verified-email linking, hashed sessions; Postgres
                     write-through + boot load for the section-2 tables
+  portal.blood      the portal data plane: session-authenticated JSON
+                    API under /portal/api/* (me, queues, status,
+                    queue creation, key/session revocation) with all
+                    customer-facing derivations (see "Portal API")
   main.blood        async-reactor HTTP layer (client + provider + admin
                     surfaces, Stripe webhook, OAuth routes, portal
                     static files)
@@ -45,17 +54,18 @@ gateway/          the Standby gateway app (Blood)
     stub_provider.py  canned provider for the smoke test (pull/stream/complete)
     stripe_fixture.py signed Stripe webhook events for the smoke test
     mock_oauth.py     mock OAuth provider (GitHub/Google shapes) for smoke
-    smoke.sh          end-to-end smoke, phases 1-25: core lifecycle and
+    smoke.sh          end-to-end smoke, phases 1-42: core lifecycle and
                       crash recovery, Stripe provisioning, OAuth login,
-                      portal serving
+                      portal serving, the hardening fixes, PRD fix
+                      pass 1, and the portal API
     smoke-evidence.log  captured output of the last smoke run
   check.sh          THE verify entry point (see below)
-portal/           customer portal pages (static skeletons, sample data)
+portal/           customer portal pages (live shells over the Portal API)
   login.html        GitHub/Google sign-in (buttons hit the real /auth/*
                     routes when served by the gateway)
-  dashboard.html    queues, usage, members (sample data)
-  settings.html     account/queue settings (sample data)
-  portal.css/js     shared styling + placeholder-action toasts
+  dashboard.html    queues, usage, members — rendered from /portal/api/*
+  settings.html     account/identity/sessions — rendered from /portal/api/*
+  portal.css/js     shared styling + the data plane (fetch + render)
   INVENTORY.md      the content contract the pages were built from
   DESIGN-REPORT.md  the unslop pass report for the portal pages
 inference/        the inference service (Provider #0) — standalone
@@ -117,9 +127,11 @@ the gateway store:
   embedded both texts and is the audit's gap 13.1). Job content lives
   only in gateway memory: the prompt until completion, the result
   until completion + `STANDBY_RESULT_TTL_SECS` (default 24h), then it
-  is pruned. Snapshot format is v2 for the same reason — a v1
-  snapshot (which embedded content) no longer parses, deliberately;
-  a dev database holding one must be reset.
+  is pruned. Snapshot format is v3 — v1 (which embedded content)
+  and v2 (the fix-branch interim field layout) no longer parse,
+  deliberately; a dev database holding one must be reset (the local
+  `standby` dev database was dropped and recreated for this
+  integration; check.sh databases are always fresh).
 - `standby_snapshots(seq bigint PK, state text)` — full-state
   snapshot every `STANDBY_SNAPSHOT_EVERY` events (default 128),
   written with the prune of covered events in one transaction. Events
@@ -206,7 +218,7 @@ gateway/check.sh
    and running, then `standby_test` is dropped, recreated, and given
    `db/schema.sql` (the smoke test does the same for `standby_smoke`)
 2. `blood check` — type + ownership + linear-resource checking
-3. `blood test` — the full unit suite (46 tests): solvency bound (a flooding queue can
+3. `blood test` — the full unit suite (51 tests): solvency bound (a flooding queue can
    never cost more than 0.95 x net revenue — at BOTH price tiers),
    maintenance whole-job gate,
    floor fairness (max-min), liar-provider metering, input-token
@@ -222,11 +234,14 @@ gateway/check.sh
    section-2 tables and reloads), the Stripe suite (RFC 4231 HMAC
    vectors, header parsing, tamper/stale rejection, deposit
    provisioning at the founding tier + replay dedupe + snapshot
-   round-trip, refund revocation), and the OAuth
+   round-trip, refund revocation), the OAuth
    suite (RFC 7636 PKCE vector, URL encoding, provider payload
-   parsing, login/linking/expiry/logout, session-vs-key separation)
+   parsing, login/linking/expiry/logout, session-vs-key separation),
+   and the portal derivation suite (status bands, month-sum
+   rollover, median wait from real stamps, per-tier floor
+   conversion, burst telemetry rule)
 4. `blood build` — produces `gateway/standby_gateway`
-5. `tools/smoke.sh` — boots the real server (on Postgres) and asserts 35 phases, in order:
+5. `tools/smoke.sh` — boots the real server (on Postgres) and asserts 42 phases, in order:
    phases 1-14, the core: auth negatives (no key / bad key /
    admin-token misuse -> 401), provisioning through the admin
    endpoint, the milestone-1 round trip (bounded-hold 429 +
@@ -270,7 +285,19 @@ gateway/check.sh
    it; a `charge.refunded` webhook revokes the deposit queue's key
    (redelivery deduped, unknown payment intent ignored); and admin
    provisioning pins founding vs standard budgets (28204 vs 35265
-   cents).
+   cents). Phases 36-42, the portal API (on the plain server variant
+   — the provider-secret gate was already proven in 33-35, and all
+   state persists in Postgres across the restart): mock-OAuth login
+   into /portal/api/me with credential separation in both
+   directions; portal queue creation returning the key once, with an
+   honest listing (suffix only, never a full key); a real completion
+   moving tokens_served_this_month by exactly the gateway count
+   (+7) and the status ticket showing the derived floor (91) with
+   burst null until a telemetry heartbeat makes it 813; second-user
+   isolation; a viewer membership inserted in SQL surviving a
+   restart, the viewer's revoke refused (403), the owner's revoke
+   killing the key; session revocation scoped to the owner; and the
+   served pages carrying no sample data.
 
 Prerequisite: the Blood toolchain (`~/.blood/bin/blood`, v0.0.29) and
 python3 for the stub provider. Postgres is handled by step 1. No other
@@ -417,6 +444,102 @@ HTTP is plain `http://` (see the HTTPS-SWAP note in `oauth.blood`);
 production terminates/exchanges over TLS via the `tls.awslc` stack
 or a local TLS proxy before real providers are configured.
 
+## Portal API
+
+The portal's data plane (`gateway/portal.blood`): a session-
+authenticated JSON API under `/portal/api/`. The dashboard and
+settings pages are shells — every value on them is fetched from
+these endpoints at load time; there is no sample data left.
+
+**Auth rule, no exceptions:** the `standby_session` cookie, and
+only the cookie. API keys are never consulted here (a request
+carrying one and no cookie gets 401), and a session cookie never
+authorizes `/v1/*` (the client surface looks up key hashes; a
+cookie is not a key). Both directions are asserted in the smoke
+(phases 20 and 36). Auth is resolved once, before routing, in
+`handle_portal_api`.
+
+| Route | Returns / does |
+|---|---|
+| `GET /portal/api/me` | `{user: {id, email, display_name, created_at}, identities: [{provider, linked, email}], sessions: [{id, created_at, last_seen_at, current}]}` — both providers always listed, linked or not. |
+| `GET /portal/api/queues` | Every queue the caller is a member of (`queue_members`), each with the caller's `role` and the derivations below. Never a full key or a key hash — keys appear as `{id: "1", suffix, created_at, revoked}`. |
+| `GET /portal/api/status` | The Now Serving ticket: `{burst_tok_per_sec, floor_tok_per_sec, median_wait_secs, queues}`. |
+| `POST /portal/api/queues` | Creates a queue owned by the caller (owner membership), name from the JSON body; `201` with the queue plus its first API key, shown **once** (same rule as admin/Stripe provisioning). |
+| `POST /portal/api/queues/{id}/keys/{key_id}/revoke` | Owner/admin only — a viewer gets 403, a non-member 404 (no existence leak). Revokes through the store's existing revocation path; the key then fails `/v1` auth. |
+| `POST /portal/api/sessions/{id}/revoke` | Revokes one of the caller's OTHER sessions (another user's session is a 404). The current session is refused with 400 — that is what `POST /auth/logout` is for. |
+
+**Derivations** (all computed from live store state at request
+time; where the data does not exist the API returns `null` and the
+page renders a dash — it never invents a number):
+
+- **status** — from controller state (TRD §2.4): `maintenance`
+  when the queue has served its whole monthly budget
+  (`served >= budget` — new work is refused until rollover);
+  else `at floor` when the priority score is in the floor-only
+  band (`score < 10`); else `serving`.
+- **speed_now** — `mode: "floor"` for at-floor/maintenance queues:
+  the per-model guaranteed floor in tok/s (derivation below).
+  `mode: "burst"` for serving queues: the fleet's current delivered
+  rate (below), `null` when no live provider reports telemetry.
+- **Floor derivation (the honest math).** The controller's floor is
+  a VALUE rate, not a token rate: a queue may always spend its
+  monthly budget B ÷ 720 per hour (TRD §2.5 amendment), where B is
+  the queue's OWN tier budget (fix pass 1: B ≈ $352.65 standard,
+  ≈ $282.04 founding, at ratio 0.55). Converted at a model's list
+  price with NO cache assumption — floor_tok/s = (B / 720) × 1e6 /
+  price / 3600 — that is ≈91 tok/s for the hero model on a standard
+  queue and ≈73 tok/s on a founding queue; the `/status` ticket
+  quotes the standard-tier figure. Because metering is weighted
+  (Fix D: cached input tokens consume budget at 0.1× weight), the
+  RAW tok/s actually delivered at the floor rises with the cache
+  hit rate — the displayed figure is therefore the guaranteed
+  minimum, and the portal labels it exactly that ("floor ·
+  guaranteed"). It is deliberately NOT the ~180 tok/s of the early
+  marketing drafts, which assumed a cheaper supply ratio and
+  cache-hit economics rolled together.
+- **burst** (`/status` and burst-mode `speed_now`) — the sum of
+  `telemetry.delivered_tok_s_ewma` over providers whose heartbeat
+  is ≤15 s old AND that actually report the field. A live provider
+  whose heartbeat carries no telemetry contributes nothing; if no
+  live provider reports a rate, burst is `null`.
+- **tokens_served_this_month** — the sum of gateway-counted tokens
+  in the ledger for the current controller month (completions
+  whose tick falls in the current 720-tick block; the controller
+  month and the calendar month roll together at deploy time).
+- **median_wait_secs** — the median submit→complete time of jobs
+  on the CALLER's queues completed in the last hour, from runtime
+  submit/done stamps the handlers record (monotonic clock; jobs
+  are not stamped across restarts, so the window simply has less
+  data after one). `null` when nothing completed in the window.
+- **model** — the model of the queue's most recent job; the hero
+  model (`deepseek-flash`) before the queue has run anything.
+- **concurrent_streams** — the per-queue cap (`CONCURRENCY_CAP`)
+  and the live in-flight count.
+
+**Key metadata.** Each queue has exactly one key (the store's key
+model). At provisioning time — all three paths: admin, Stripe,
+portal — the gateway records the key's last-4 suffix and creation
+time on the queue (`Queue.key_suffix` / `created_ns`, persisted as
+trailing fields on the queue event and snapshot line, so older
+records load with empty/0). That is display metadata only; auth
+still uses the hash, and neither the key nor the hash ever leaves
+the server after the one-time reveal.
+
+**Billing gating — OPEN launch decision.** Portal queue creation
+is the portal's own provisioning path and is currently ungated:
+any signed-in user can create a queue and get a working key. The
+deposit/Stripe flow remains the paying-customer path. Whether
+portal-created queues require a deposit (or are capped, or are
+disabled) before launch is Lundin's call, still open — do not
+treat the current ungated behavior as the launch policy.
+
+Checks: unit tests pin the status bands, the month-sum rollover,
+the median wait, the floor conversion, and the burst telemetry
+rule; smoke phases 36–42 exercise the whole API over real HTTP
+(mock-OAuth login, portal + admin provisioning, an exact +7-token
+completion, second-user isolation, viewer 403, key death after
+revoke, session revocation scoping, no-sample-data pages).
+
 ## Portal pages
 
 The gateway serves `portal/` same-origin (allowlist of the five
@@ -424,11 +547,16 @@ assets; anything else under `/portal/` falls through to the auth
 routes and 404s): `GET /portal/login.html`, `/portal/dashboard.html`,
 `/portal/settings.html`, `/portal/portal.css`, `/portal/portal.js`,
 read from `STANDBY_PORTAL_DIR` (default `../portal` relative to the
-gateway working directory). The pages are sample-data skeletons —
-their footers say so — and only the login flow is real: the sign-in
-buttons link `/auth/github/start` and `/auth/google/start` on the
-same origin. Wiring the dashboard/settings pages to live data is
-later work.
+gateway working directory). The pages are shells over the Portal
+API above: `portal.js` fetches on load, renders loading and empty
+states, and redirects to the login page on any 401. The login
+page's sign-in buttons link `/auth/github/start` and
+`/auth/google/start` on the same origin, and an already-signed-in
+visitor is forwarded straight to the dashboard. Elements the API
+does not back were removed rather than left as placeholders —
+identity Unlink, Invite member, Edit profile, a standalone Create
+key (keys are minted with their queue), the settings Plan row, and
+the keys' Last used column; see `portal/INVENTORY.md`.
 
 ## Inference service (Provider #0)
 
@@ -443,30 +571,38 @@ either side noticing.
   preferred — RadixAttention prefix caching is a §4.4 conformance
   requirement — or vLLM) on the GPU box. It pulls only when the
   backend health check passes and a local concurrency slot is free,
-  passes the gateway's prompt to the backend byte-for-byte (no
-  re-templating — §4.4 prefix discipline), forwards chunks as they
-  arrive (the gateway meters them itself), and reports the backend's
-  usage as advisory only. Backend death mid-job = abandon, never
-  complete; gateway loss = abandon and keep heartbeating.
+  forwards the conversation byte-for-byte (a chat job's serialized
+  messages array goes to the backend AS the messages array — no
+  re-templating, §4.4 prefix discipline), forwards chunks as they
+  arrive (the gateway meters them itself), and completes with the
+  backend's usage as advisory data: `reported_tokens` plus
+  `cached_tokens`, which the gateway caps at the job's prompt
+  tokens and prices at 0.1× (Fix D). When the gateway is configured
+  with `STANDBY_PROVIDER_SECRET`, the agent presents it as
+  `X-Provider-Secret` on every `/internal/*` call (from its own
+  `STANDBY_PROVIDER_SECRET` env var; `gateway_call` is the single
+  choke point). Backend death mid-job = abandon, never complete;
+  gateway loss = abandon and keep heartbeating.
 - `mock_backend.py` stands in for SGLang/vLLM in development: a
   deterministic OpenAI-compatible streaming backend with an explicit
   block prefix-cache model. E2E only.
 - Verify: `inference/check.sh` boots Postgres, the real gateway, the
-  mock backend, and the agent, and asserts the full path end-to-end —
-  streaming + non-streaming completions with gateway-side metering,
-  cached-token advisory telemetry on a repeated prefix, backend death
-  mid-job (no completion; lease-expiry requeue completes it with a
-  clean count), and gateway kill -9 (agent reconnects and resumes).
-  Note: since the zero-retention fix, a gateway RESTART fails any
-  in-flight job (its prompt is gone by design) — the inference e2e's
-  restart expectations predate that change and need revisiting on
-  that branch.
-- Two protocol gaps found while building it are recorded in
-  `inference/README.md`: the gateway has no lease-expiry yet (TRD
-  §2.2 specifies one; today recovery happens on gateway restart), and
-  `/complete` has no per-job cached-token field (§4.4) — the agent
-  reports cached tokens in its log + heartbeat aggregates until the
-  gateway grows one.
+  mock backend, and the agent — the gateway provider-secret-gated
+  for the whole run — and asserts the full path end-to-end:
+  streaming + non-streaming completions with gateway-side metering;
+  cached-token advisory on a repeated prefix, asserted in the
+  agent's log AND in the gateway's `cached_tokens_total`; backend
+  death mid-job (agent abandons, no charge; the gateway restart
+  then FAILS the job under zero-retention recovery, and a fresh
+  resubmission completes with exactly one ledger entry); and
+  gateway kill -9 (agent reconnects and resumes). A phase-0 unit
+  check pins `job_messages` (the Fix C forwarding rule).
+- The two protocol gaps found while building it — no provider
+  lease expiry (TRD §2.2) and no per-job cached-token field on
+  `/complete` (§4.4) — were both closed gateway-side (hardening
+  pass, then fix pass 1); `inference/README.md`'s protocol notes
+  record the findings and their resolutions, including the ZDR
+  recovery change and the provider-secret gate.
 
 ## Product decisions (2027-01-01)
 

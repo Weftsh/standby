@@ -19,13 +19,14 @@ queue e2e provisioned
 streamed words=40 ledger=0->1
 == (b) non-streaming completion ==
 NOTE: the client sends an explicit Idempotency-Key — the gateway's no-key fingerprint path crashes it (README protocol note #3)
-{"status": 200, "id": "chatcmpl-2", "object": "chat.completion", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "message": {"role": "assistant", "content": "radix heartbeat serving evict agent chain latency agent compute job standby prompt burst hash radix token heartbeat context resident solvent pull gateway ledger context prompt resident block job resident cache meter prompt compute prefix priority evict stream ledger model gateway"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 40, "total_tokens": 50}}
+{"status": 200, "id": "chatcmpl-2", "object": "chat.completion", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "message": {"role": "assistant", "content": "radix heartbeat serving evict agent chain latency agent compute job standby prompt burst hash radix token heartbeat context resident solvent pull gateway ledger context prompt resident block job resident cache meter prompt compute prefix priority evict stream ledger model gateway"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 13, "completion_tokens": 40, "total_tokens": 53, "prompt_tokens_details": {"cached_tokens": 0}}}
 == (c) prefix cache: advisory cached tokens on the repeat ==
 job 3 cached_tokens=0; job 4 cached_tokens=192
-== (d) backend dies mid-job: no completion; requeue completes it clean ==
+== (d) backend dies mid-job: no completion; ZDR recovery fails it; resubmission completes ==
 job 5 abandoned by the agent, uncharged, still leased at the gateway
-gateway restarted: its recovery returns RUNNING jobs to QUEUED (metering reset)
-{"id": 5, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "e2e", "gateway_tokens": 24, "reported_tokens": 24, "value_cents": 0, "result": "node radix agent prompt priority budget prefix capacity block prefix solvent chain checkpoint token token block ledger job heartbeat checkpoint hash margin solvent evict"}
+gateway restarted: ZDR recovery FAILS in-flight jobs (prompts are never persisted)
+{"status": "failed", "id": 5, "object": "job", "model": "deepseek-flash", "queue": "e2e", "gateway_tokens": 0, "reported_tokens": 0, "prompt_tokens": 12, "cached_tokens": 0, "value_cents": 0, "result": null}
+{"id": 6, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "e2e", "gateway_tokens": 24, "reported_tokens": 24, "prompt_tokens": 12, "cached_tokens": 0, "value_cents": 0, "result": "node radix agent prompt priority budget prefix capacity block prefix solvent chain checkpoint token token block ledger job heartbeat checkpoint hash margin solvent evict"}
 == (e) gateway kill -9: agent reconnects and resumes on its own ==
-{"id": 6, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "e2e", "gateway_tokens": 16, "reported_tokens": 16, "value_cents": 0, "result": "idle standby window queue gateway budget pull solvent capacity serving compute solvent block serving prefetch capacity"}
+{"id": 7, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "e2e", "gateway_tokens": 16, "reported_tokens": 16, "prompt_tokens": 11, "cached_tokens": 0, "value_cents": 0, "result": "idle standby window queue gateway budget pull solvent capacity serving compute solvent block serving prefetch capacity"}
 == e2e done: ALL ASSERTIONS PASSED ==

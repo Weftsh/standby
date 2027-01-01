@@ -123,10 +123,18 @@ pub fn f_raw(f: Vec<str>, i: u64) -> str {
 // ---------- event bodies (persist_note prepends the seq) ----------
 
 pub fn ev_queue_body(id: str, key_hash: str, budget: f64, maint_rate: f64, tier: u64, net: f64) -> str {
-    // tier + net ride as trailing fields: events written before tiers
-    // existed parse tier as 0 (standard) and net as 0, and the apply
-    // path substitutes the tier's net for a missing one.
-    "queue\t${esc(id)}\t${key_hash}\t${budget}\t${maint_rate}\t${tier}\t${net}"
+    ev_queue_body2(id, key_hash, budget, maint_rate, tier, net, "", 0)
+}
+
+// Full form. Field layout (after the kind): id, key_hash, budget,
+// maint_rate, tier, net, key_suffix, created_ns. Tier + net come from
+// fix pass 1 (per-queue price tiers); the portal key metadata (key
+// suffix for display, wall-clock creation time) rides as the last two
+// trailing fields. Events written before a field existed parse it as
+// 0 / "" and the apply path substitutes defaults, so old logs replay
+// identically.
+pub fn ev_queue_body2(id: str, key_hash: str, budget: f64, maint_rate: f64, tier: u64, net: f64, key_suffix: str, created_ns: u64) -> str {
+    "queue\t${esc(id)}\t${key_hash}\t${budget}\t${maint_rate}\t${tier}\t${net}\t${esc(key_suffix)}\t${created_ns}"
 }
 
 pub fn ev_revoke_body(queue_id: str) -> str {
@@ -164,7 +172,17 @@ pub fn ev_tick_body() -> str {
 // computed by the caller. The payment intent rides as a trailing
 // field so a later charge.refunded can find this deposit.
 pub fn ev_deposit_body(d: Deposit, key_hash: str, budget: f64, maint_rate: f64) -> str {
-    "deposit\t${esc(d.event_id)}\t${esc(d.session_id)}\t${esc(d.queue_id)}\t${key_hash}\t${esc(d.email)}\t${d.amount_cents}\t${esc(d.currency)}\t${esc(d.ref_tag)}\t${budget}\t${maint_rate}\t${esc(d.answers)}\t${esc(d.payment_intent)}"
+    ev_deposit_body2(d, key_hash, budget, maint_rate, "", 0)
+}
+
+// Full form. Field layout (after the kind): event_id, session_id,
+// queue_id, key_hash, email, amount_cents, currency, ref_tag, budget,
+// maint_rate, answers, payment_intent, key_suffix, created_ns. The
+// payment_intent (fix pass 1) lets a later charge.refunded find this
+// deposit; the portal key metadata rides as the last two trailing
+// fields and defaults to "" / 0 for older events.
+pub fn ev_deposit_body2(d: Deposit, key_hash: str, budget: f64, maint_rate: f64, key_suffix: str, created_ns: u64) -> str {
+    "deposit\t${esc(d.event_id)}\t${esc(d.session_id)}\t${esc(d.queue_id)}\t${key_hash}\t${esc(d.email)}\t${d.amount_cents}\t${esc(d.currency)}\t${esc(d.ref_tag)}\t${budget}\t${maint_rate}\t${esc(d.answers)}\t${esc(d.payment_intent)}\t${esc(key_suffix)}\t${created_ns}"
 }
 
 // A refund event: the Stripe event id (which joins the seen set on
@@ -189,7 +207,10 @@ pub fn store_apply_event(mut s: Store, line: str) -> u64 {
         let tier = f_u64(f, 6)
         let net0 = f_f64(f, 7)
         let net = if net0 > 0.0 { net0 } else { tier_net(tier) }
-        let _ = store_add_queue_full(mut s, f_str(f, 2), f_raw(f, 3), f_f64(f, 4), f_f64(f, 5), tier, net)
+        let qi = store_add_queue_full(mut s, f_str(f, 2), f_raw(f, 3), f_f64(f, 4), f_f64(f, 5), tier, net)
+        if qi != std.u64.MAX {
+            store_set_key_meta(mut s, f_str(f, 2), f_str(f, 8), f_u64(f, 9))
+        }
     } else if kind == "revoke" {
         let _ = store_revoke_queue(mut s, f_str(f, 2))
     } else if kind == "submit" {
@@ -215,7 +236,10 @@ pub fn store_apply_event(mut s: Store, line: str) -> u64 {
             refunded: false,
         }
         // deposits are founding-tier by definition (see ev_deposit_body)
-        let _ = store_record_deposit(mut s, d, f_raw(f, 5), f_f64(f, 10), f_f64(f, 11), TIER_FOUNDING)
+        let qi = store_record_deposit(mut s, d, f_raw(f, 5), f_f64(f, 10), f_f64(f, 11), TIER_FOUNDING)
+        if qi != std.u64.MAX {
+            store_set_key_meta(mut s, f_str(f, 4), f_str(f, 14), f_u64(f, 15))
+        }
     } else if kind == "refund" {
         let _ = store_record_refund(mut s, f_str(f, 2), f_str(f, 3))
     } else {
@@ -228,12 +252,16 @@ pub fn store_apply_event(mut s: Store, line: str) -> u64 {
 
 pub fn snapshot_text(s: Store, seq: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(4096)
-    // Format v2: job lines carry counts + hashes only (ZDR). A v1
+    // Format v3: job lines carry counts + hashes only (ZDR); queue
+    // lines carry tier + net (fix pass 1) AND the portal key metadata;
+    // ledger lines carry prompt_tokens AND the completion tick. A v1
     // snapshot (which embedded prompt/result text) no longer parses —
     // deliberately: restoring one would resurrect the content the
-    // retention fix removed. Dev databases holding v1 snapshots must
-    // be reset (check.sh always uses fresh ones).
-    out.push_str("standby-snapshot\t2\n")
+    // retention fix removed. A v2 snapshot (the fix-branch interim
+    // layout, whose queue/ledger tails differ) does not parse either.
+    // Dev databases holding v1/v2 snapshots must be reset (check.sh
+    // always uses fresh ones).
+    out.push_str("standby-snapshot\t3\n")
     out.push_str("seq\t${seq}\n")
     out.push_str("ratio\t${s.ratio}\n")
     out.push_str("tick\t${s.tick}\n")
@@ -241,7 +269,7 @@ pub fn snapshot_text(s: Store, seq: u64) -> str {
     for qi in 0..s.queues.len() {
         let q = s.queues[qi]
         let rev: u64 = if q.revoked { 1 } else { 0 }
-        out.push_str("queue\t${esc(q.id)}\t${q.key_hash}\t${rev}\t${q.score}\t${q.served}\t${q.budget}\t${q.maint_rate}\t${q.maint_bucket}\t${q.tick_served}\t${q.window_sum}\t${q.window_len}\t${q.window_head}\t${q.in_flight}\t${q.jobs_done}\t${q.tier}\t${q.net}\n")
+        out.push_str("queue\t${esc(q.id)}\t${q.key_hash}\t${rev}\t${q.score}\t${q.served}\t${q.budget}\t${q.maint_rate}\t${q.maint_bucket}\t${q.tick_served}\t${q.window_sum}\t${q.window_len}\t${q.window_head}\t${q.in_flight}\t${q.jobs_done}\t${q.tier}\t${q.net}\t${esc(q.key_suffix)}\t${q.created_ns}\n")
         out.push_str("window\t${qi}\t")
         for w in 0..FLOOR_WINDOW {
             if w > 0 {
@@ -257,7 +285,7 @@ pub fn snapshot_text(s: Store, seq: u64) -> str {
     }
     for li in 0..s.ledger.len() {
         let e = s.ledger[li]
-        out.push_str("ledger\t${e.job_id}\t${esc(e.queue_id)}\t${esc(e.model)}\t${e.tokens}\t${e.value}\t${e.cost}\t${e.reported}\t${e.cached_tokens}\t${e.prompt_tokens}\n")
+        out.push_str("ledger\t${e.job_id}\t${esc(e.queue_id)}\t${esc(e.model)}\t${e.tokens}\t${e.value}\t${e.cost}\t${e.reported}\t${e.cached_tokens}\t${e.prompt_tokens}\t${e.tick}\n")
     }
     for ri in 0..s.reports.len() {
         out.push_str("report\t${esc(s.reports[ri].provider_id)}\t${s.reports[ri].reported}\n")
@@ -290,7 +318,7 @@ pub struct LoadedStore {
 pub fn parse_snapshot(text: str) -> LoadedStore {
     let bad = LoadedStore { store: Store.new(DEFAULT_RATIO), seq: 0, ok: false, found: false, pg: Pg.disconnected(), db_ok: false }
     let lines = split_on(text, 10)
-    if lines.len() == 0 || lines[0] != "standby-snapshot\t2" {
+    if lines.len() == 0 || lines[0] != "standby-snapshot\t3" {
         return bad
     }
     let ratio: f64 = DEFAULT_RATIO
@@ -324,6 +352,8 @@ pub fn parse_snapshot(text: str) -> LoadedStore {
             s.queues.push(Queue {
                 id: f_str(f, 1),
                 key_hash: f_raw(f, 2),
+                key_suffix: f_str(f, 17), // trailing fields; older snapshots read "" / 0
+                created_ns: f_u64(f, 18),
                 revoked: f_u64(f, 3) == 1,
                 tier: qtier,
                 net: if qnet0 > 0.0 { qnet0 } else { tier_net(qtier) },
@@ -372,6 +402,7 @@ pub fn parse_snapshot(text: str) -> LoadedStore {
                 done_ns: 0,
                 cached_tokens: f_u64(f, 14),
                 lease_until_ns: 0, // leases are runtime-only, never persisted
+                submit_ns: 0, // timing stamps are runtime-only too (portal median wait)
             })
         } else if kind == "ledger" {
             s.ledger.push(LedgerEntry {
@@ -384,6 +415,7 @@ pub fn parse_snapshot(text: str) -> LoadedStore {
                 reported: f_u64(f, 7),
                 cached_tokens: f_u64(f, 8),
                 prompt_tokens: f_u64(f, 9), // trailing field; older snapshots read 0
+                tick: f_u64(f, 10), // trailing field; older snapshots read 0
             })
         } else if kind == "report" {
             s.reports.push(ReportTotal { provider_id: f_str(f, 1), reported: f_u64(f, 2) })
@@ -543,6 +575,7 @@ fn persist_test_models() -> Vec<str> {
 fn sample_store() -> Store {
     let s = Store.new(DEFAULT_RATIO)
     let _ = store_add_queue(mut s, "alpha", hash_api_key("sk-standby-alpha"))
+    store_set_key_meta(mut s, "alpha", "cdef", 1767225600000000000)
     let _ = store_add_queue(mut s, "beta", hash_api_key("sk-standby-beta"))
     let _ = store_revoke_queue(mut s, "beta")
     let j1 = store_submit(mut s, "alpha", "deepseek-flash", "hello\tworld\nwith escapes \\ ok", 100, "k1")
@@ -591,6 +624,9 @@ test "persistence: snapshot round-trip preserves the whole store" {
     assert r.ledger.len() == 1
     // queue state, bit for bit
     let a = store_queue_index(r, "alpha")
+    // portal key metadata (suffix + creation stamp) round-trips too
+    assert r.queues[a].key_suffix == "cdef"
+    assert r.queues[a].created_ns == 1767225600000000000
     assert r.queues[a].served == s.queues[store_queue_index(s, "alpha")].served
     assert r.queues[a].score == s.queues[store_queue_index(s, "alpha")].score
     assert r.queues[a].window_sum == s.queues[store_queue_index(s, "alpha")].window_sum
@@ -617,6 +653,7 @@ test "persistence: snapshot round-trip preserves the whole store" {
     assert r.ledger[0].prompt_tokens == 6
     assert r.ledger[0].reported == 999999
     assert r.ledger[0].value == s.ledger[0].value
+    assert r.ledger[0].tick == s.ledger[0].tick // the portal month bucket survives
     assert r.reports.len() == 1
     assert r.providers.len() == 1
 }
@@ -687,7 +724,7 @@ test "persistence: replay + recovery of an in-flight job fails it and never char
     let lines = Vec.new<str>()
     let h = hash_api_key("sk-standby-alpha")
     lines.push("1\t${ev_queue_body("alpha", h, store_budget(DEFAULT_RATIO), store_maint_rate(), TIER_STANDARD, NET_STANDARD)}")
-    lines.push("2\t${ev_submit_body(Job { id: 1, queue_id: "alpha", model: "deepseek-flash", prompt: "hi", prompt_hash: content_hash("hi"), prompt_tokens: 1, max_tokens: 100, got_tokens: 0, reported_tokens: 0, cached_tokens: 0, value: 0.0, state: JOB_QUEUED, submit_tick: 0, provider_id: "", idem_key: "k1", result: "", result_dropped: false, done_ns: 0, lease_until_ns: 0 })}")
+    lines.push("2\t${ev_submit_body(Job { id: 1, queue_id: "alpha", model: "deepseek-flash", prompt: "hi", prompt_hash: content_hash("hi"), prompt_tokens: 1, max_tokens: 100, got_tokens: 0, reported_tokens: 0, cached_tokens: 0, value: 0.0, state: JOB_QUEUED, submit_tick: 0, provider_id: "", idem_key: "k1", result: "", result_dropped: false, done_ns: 0, lease_until_ns: 0, submit_ns: 0 })}")
     lines.push("3\t${ev_pull_body(1, "prov-1")}")
     let s = Store.new(DEFAULT_RATIO)
     for li in 0..lines.len() {

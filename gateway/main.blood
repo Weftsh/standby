@@ -26,6 +26,10 @@ namespace standby_gateway
 //                               the deposit product -> auto-provision
 //                               (only when STANDBY_STRIPE_WEBHOOK_SECRET
 //                               is set; otherwise the route is 404)
+//   GET  /portal/api/me         portal JSON API (portal.blood):
+//   GET  /portal/api/queues     session-cookie auth ONLY — the data
+//   GET  /portal/api/status     plane behind the portal pages
+//   POST /portal/api/queues     (+ key revoke, session revoke)
 //   GET  /health
 //
 // Milestone 2: state is durable and client auth is by real
@@ -47,7 +51,7 @@ const TICK_NS: u64 = 1000000000 // 1s reactor tick: keepalives + hold checks
 
 // ---------- small helpers ----------
 
-fn find_sub(s: str, needle: str) -> u64 {
+pub fn find_sub(s: str, needle: str) -> u64 {
     s.find(needle) ?? std.u64.MAX
 }
 
@@ -76,7 +80,7 @@ fn request_complete(s: str) -> bool {
     s.len() - (end + 4) >= content_length(s)
 }
 
-fn request_body(s: str) -> str {
+pub fn request_body(s: str) -> str {
     let end = find_sub(s, "\r\n\r\n")
     if end == std.u64.MAX {
         return ""
@@ -92,7 +96,7 @@ fn push_str(mut b: std.bytes.Bytes, s: str) {
 
 // Minimal JSON field extraction (flat objects, string values with the
 // common escapes). Enough for OpenAI-shaped requests at milestone 1.
-fn json_str(body: str, key: str) -> str {
+pub fn json_str(body: str, key: str) -> str {
     let pat = "\"${key}\""
     let at = find_sub(body, pat)
     if at == std.u64.MAX {
@@ -298,7 +302,7 @@ fn json_models(body: str) -> Vec<str> {
     v
 }
 
-fn json_escape(s: str) -> str {
+pub fn json_escape(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len() + 8)
     for i in 0..s.len() {
         let c = s.byte(i)
@@ -389,7 +393,7 @@ fn cents(v: f64) -> u64 {
 
 // ---------- cookies, query strings, redirect responses (OAuth) ----------
 
-fn cookie_value(req: str, name: str) -> str {
+pub fn cookie_value(req: str, name: str) -> str {
     let all = header_value(req, "cookie")
     if all.len() == 0 {
         return ""
@@ -556,7 +560,7 @@ pub struct Server {
 }
 
 // Record one durable mutation (already applied to the store).
-fn log_event(mut s: Server, body: str) needs { Libpq, std.sys.Stdio } {
+pub fn log_event(mut s: Server, body: str) needs { Libpq, std.sys.Stdio } {
     persist_note(mut s.persist, s.gw, body)
 }
 
@@ -564,7 +568,7 @@ fn log_event(mut s: Server, body: str) needs { Libpq, std.sys.Stdio } {
 // (oauth.blood). Auth state is never in the event log. A failed
 // write warns loudly; the in-memory change stands (durability
 // degraded, live correctness kept — same policy as persist_note).
-fn log_oauth(mut s: Server, body: str) needs { Libpq, std.sys.Stdio } {
+pub fn log_oauth(mut s: Server, body: str) needs { Libpq, std.sys.Stdio } {
     if !oauth_pg_apply(s.persist.pg.conn, body) {
         std.sys.Stdio.eprintln("WARN oauth: auth state change was NOT written to Postgres: ${pg_error(s.persist.pg.conn)}")
     }
@@ -573,7 +577,7 @@ fn log_oauth(mut s: Server, body: str) needs { Libpq, std.sys.Stdio } {
 // Generate a fresh API key: "sk-standby-" + 48 hex chars from the OS
 // CSPRNG. The plaintext leaves the process exactly once, in the
 // provisioning response; only hash_api_key(key) is stored or logged.
-fn gen_api_key() -> str needs { std.sys.Random } {
+pub fn gen_api_key() -> str needs { std.sys.Random } {
     let raw = std.sys.Random.bytes(24) ?? Vec.new<u8>()
     "sk-standby-${hex_encode(raw)}"
 }
@@ -720,12 +724,12 @@ fn hang_up(mut s: Server, mut poll: std.sys.Poller, raw: i32) needs { std.sys.Po
 
 // ---------- response builders ----------
 
-fn respond(mut c: Conn, status: str, body: str) {
+pub fn respond(mut c: Conn, status: str, body: str) {
     push_str(mut c.outbox, "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")
     c.phase = 2
 }
 
-fn respond_error(mut c: Conn, status: str, message: str) {
+pub fn respond_error(mut c: Conn, status: str, message: str) {
     respond(mut c, status, "{\"error\": {\"message\": \"${json_escape(message)}\", \"type\": \"standby_error\"}}")
 }
 
@@ -785,12 +789,13 @@ fn expire_hold(mut s: Server, mut c: Conn, now: u64) {
 
 // ---------- portal static pages ----------
 
-// The portal (portal/ in the repo) is a static skeleton — sample
-// data, honest placeholders; only the login flow behind it is live.
-// The gateway serves the pages same-origin so the login buttons'
-// /auth/{provider}/start links are real routes. Allowlist only:
-// request input never becomes a filesystem path.
-fn request_path(req: str) -> str {
+// The portal (portal/ in the repo) is served same-origin so the
+// login buttons' /auth/{provider}/start links are real routes and
+// the pages' /portal/api/ calls share the session cookie. The pages
+// are shells: every value on them comes from the portal API at load
+// time. Allowlist only: request input never becomes a filesystem
+// path.
+pub fn request_path(req: str) -> str {
     let eol = find_sub(req, "\r\n")
     let line = if eol == std.u64.MAX { req.clone() } else { req[0..eol].clone() }
     let sp1 = find_sub(line, " ")
@@ -1010,7 +1015,7 @@ fn path_id(req: str, prefix: str) -> u64 {
 // at-least-once, and the persisted seen-marker makes a redelivery a
 // 200 no-op. Non-deposit events are acknowledged and ignored: Stripe
 // should not retry them, and there is nothing to record.
-fn handle_stripe_event(mut s: Server, mut c: Conn, body: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, Libpq } {
+fn handle_stripe_event(mut s: Server, mut c: Conn, body: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, Libpq } {
     let event_id = stripe_event_id(body)
     if event_id.len() == 0 {
         respond(mut c, "200 OK", "{\"received\": true, \"ignored\": \"no event id\"}")
@@ -1077,7 +1082,10 @@ fn handle_stripe_event(mut s: Server, mut c: Conn, body: str) needs { std.sys.Fs
         return
     }
     let dep = s.gw.deposits[s.gw.deposits.len() - 1]
-    log_event(mut s, ev_deposit_body(dep, kh, budget, maint))
+    let suffix = key_suffix_of(key)
+    let wall = std.time.wall_ns().to_u64()
+    store_set_key_meta(mut s.gw, queue_id, suffix, wall)
+    log_event(mut s, ev_deposit_body2(dep, kh, budget, maint, suffix, wall))
     // DEV key delivery: the one-time plaintext key goes to the
     // operator outbox (0600), never to the event log or the store.
     outbox_append(s.data_dir, "{\"queue\": \"${json_escape(queue_id)}\", \"api_key\": \"${key}\", \"email\": \"${json_escape(dep.email)}\", \"stripe_event\": \"${json_escape(event_id)}\", \"session\": \"${json_escape(dep.session_id)}\", \"amount_cents\": ${dep.amount_cents}, \"currency\": \"${json_escape(dep.currency)}\", \"ref\": \"${json_escape(dep.ref_tag)}\"}\n")
@@ -1145,7 +1153,17 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
         return
     }
 
-    // --- portal static pages (same-origin skeletons) ---
+    // --- portal JSON API: session-cookie auth ONLY (portal.blood) ---
+    // Sits before the static pages and before the client surface:
+    // API keys are never consulted here, and a session cookie is
+    // not a key, so neither credential can cross over.
+    if req.starts_with("GET /portal/api/") || req.starts_with("POST /portal/api/") {
+        let wall = std.time.wall_ns().to_u64()
+        handle_portal_api(mut s, mut c, req, now, wall)
+        return
+    }
+
+    // --- portal static pages (same-origin) ---
     if req.starts_with("GET /portal/") {
         let asset = portal_asset(req)
         if asset.len() > 0 {
@@ -1208,8 +1226,14 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
             // founding is the cheaper plan.
             let tier = tier_named(json_str(body, "tier"))
             let qi = store_add_queue_tier(mut s.gw, qid, kh, tier)
-            let q = s.gw.queues[qi]
-            log_event(mut s, ev_queue_body(qid, kh, q.budget, q.maint_rate, q.tier, q.net))
+            let qbudget = s.gw.queues[qi].budget
+            let qmaint = s.gw.queues[qi].maint_rate
+            let qtier = s.gw.queues[qi].tier
+            let qnet = s.gw.queues[qi].net
+            let suffix = key_suffix_of(key)
+            let wall = std.time.wall_ns().to_u64()
+            store_set_key_meta(mut s.gw, qid, suffix, wall)
+            log_event(mut s, ev_queue_body2(qid, kh, qbudget, qmaint, qtier, qnet, suffix, wall))
             if owner > 0 {
                 let mb = oauth_add_member(mut s.gw, qid, owner, "owner")
                 log_oauth(mut s, mb)
@@ -1321,6 +1345,7 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
         let id = store_submit(mut s.gw, queue_id, model, prompt, if max_tokens == 0 { 1024 } else { max_tokens }, idem)
         let ji = store_job_index(s.gw, id)
         if s.gw.jobs.len() > before {
+            store_note_submit_time(mut s.gw, id, now)
             log_event(mut s, ev_submit_body(s.gw.jobs[ji]))
         }
         let out = job_json(s.gw, ji)
@@ -1353,6 +1378,7 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
         let id = store_submit(mut s.gw, queue_id, model, prompt, if max_tokens == 0 { 1024 } else { max_tokens }, idem)
         let ji = store_job_index(s.gw, id)
         if s.gw.jobs.len() > before {
+            store_note_submit_time(mut s.gw, id, now)
             log_event(mut s, ev_submit_body(s.gw.jobs[ji]))
         }
         if s.gw.jobs[ji].state == JOB_DONE {

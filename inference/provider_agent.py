@@ -14,13 +14,17 @@ through the provider pull protocol:
 and with the local serving backend (SGLang preferred, or vLLM) through
 its OpenAI-compatible API. No shared database, no gateway internals.
 
-Job payload reality (gateway milestone 1-3): a pulled job is
-{job_id, model, queue, prompt, max_tokens}. The gateway flattens the
-client's request to a single `prompt` string, so the agent sends that
-prompt to the backend VERBATIM as one user message — no system prompt
-injected, no re-templating, no reordering (§4.4 session & prefix
-discipline: byte-stable prompts are what make the backend's prefix
-cache pay off).
+Job payload reality (gateway milestone 1-3 + fix pass 1): a pulled
+job is {job_id, model, queue, prompt, max_tokens}. The `prompt` field
+carries either a raw prompt string (async /v1/jobs submissions) or,
+for chat completions, the gateway's canonical serialization of the
+client's FULL messages array (gateway Fix C):
+[{"role": "...", "content": "..."}, ...]. The agent forwards a
+serialized array to the backend AS the messages array — roles and
+contents byte-faithful, no system prompt injected, no re-templating,
+no reordering (§4.4 session & prefix discipline: byte-stable prompts
+are what make the backend's prefix cache pay off) — and a raw prompt
+as a single user message.
 
 Failure behavior (TRD §2.7, §11 risk 5):
 - Backend dies mid-job   -> stop forwarding, NEVER complete. The job
@@ -74,6 +78,11 @@ def env(name, default=None):
 GATEWAY_URL = env("STANDBY_GATEWAY_URL", "http://127.0.0.1:8795").rstrip("/")
 BACKEND_URL = env("STANDBY_BACKEND_URL", "http://127.0.0.1:30000/v1").rstrip("/")
 PROVIDER_ID = env("STANDBY_PROVIDER_ID", "provider-0")
+# Shared secret for the gateway's /internal/* gate (gateway Fix E):
+# when set, every gateway call carries X-Provider-Secret. Must match
+# the gateway's STANDBY_PROVIDER_SECRET; unset = no header (the gate
+# is off on the gateway side too, by design).
+PROVIDER_SECRET = env("STANDBY_PROVIDER_SECRET", "")
 HEARTBEAT_SECS = float(env("STANDBY_HEARTBEAT_SECS", "5"))
 MAX_CONCURRENCY = int(env("STANDBY_MAX_CONCURRENCY", "2"))
 POLL_SECS = float(env("STANDBY_POLL_SECS", "0.5"))
@@ -172,6 +181,8 @@ def gateway_call(method, path, payload=None, timeout=15):
     try:
         body = json.dumps(payload) if payload is not None else None
         headers = {"Content-Type": "application/json"} if body else {}
+        if PROVIDER_SECRET:
+            headers["X-Provider-Secret"] = PROVIDER_SECRET
         conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
         raw = resp.read().decode("utf-8", "replace")
@@ -290,6 +301,22 @@ def extract_usage(usage):
 
 # ------------------------------------------------------------ job exec
 
+def job_messages(prompt):
+    """Build the backend messages array for a pulled job (see the
+    header note): the gateway's canonical serialization of a chat
+    request's messages array is forwarded as-is; anything else is a
+    raw prompt and becomes a single user message."""
+    try:
+        parsed = json.loads(prompt)
+    except (json.JSONDecodeError, TypeError):
+        parsed = None
+    if (isinstance(parsed, list) and parsed
+            and all(isinstance(m, dict) and "role" in m and "content" in m
+                    for m in parsed)):
+        return [{"role": m["role"], "content": m["content"]} for m in parsed]
+    return [{"role": "user", "content": prompt}]
+
+
 class JobAbandoned(Exception):
     def __init__(self, reason):
         super().__init__(reason)
@@ -307,12 +334,13 @@ def run_job(job):
     if backend_model is None:
         raise JobAbandoned(f"no backend mapping for model {gw_model}")
 
-    # §4.4 discipline: the gateway's prompt goes through byte-for-byte
-    # as a single user message. No system prompt, no wrapping, no
-    # reordering — the backend's prefix cache keys on exactly this.
+    # §4.4 discipline: the conversation goes through byte-for-byte —
+    # a serialized messages array is forwarded as the messages array,
+    # a raw prompt as one user message. No system prompt, no wrapping,
+    # no reordering — the backend's prefix cache keys on exactly this.
     payload = {
         "model": backend_model,
-        "messages": [{"role": "user", "content": job["prompt"]}],
+        "messages": job_messages(job["prompt"]),
         "max_tokens": job.get("max_tokens") or 1024,
         "stream": True,
         "stream_options": {"include_usage": True},
@@ -406,12 +434,19 @@ def run_job(job):
     try:
         status, resp_obj = gateway_call(
             "POST", f"/internal/jobs/{job_id}/complete",
-            {"reported_tokens": completion_tokens}, timeout=15)
+            {"reported_tokens": completion_tokens,
+             # Advisory KV-cache claim (TRD §4.4): the gateway caps it
+             # at the job's gateway-counted prompt_tokens and prices
+             # the capped count at 0.1x list (Fix D). 0 when the
+             # backend reported no cache usage.
+             "cached_tokens": cached_tokens or 0}, timeout=15)
     except Exception as e:
         raise JobAbandoned(f"gateway unreachable at complete: {e}")
     if status != 200:
-        # e.g. the gateway restarted and requeued the job — our lease
-        # is gone; the job will be re-pulled and re-run cleanly.
+        # e.g. our lease expired (the job was requeued and may be
+        # re-run by another provider) or the gateway restarted and
+        # failed the job under ZDR recovery — either way it is no
+        # longer ours to complete.
         raise JobAbandoned(f"gateway complete returned {status}")
 
     log("job_complete", job_id=job_id, model=gw_model,

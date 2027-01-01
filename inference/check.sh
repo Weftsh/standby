@@ -11,11 +11,15 @@
 #   (c) a repeated long prefix shows cached-token advisory telemetry
 #       from the agent (cold job: 0; warm job: the shared prefix)
 #   (d) backend killed mid-job -> the agent does NOT complete it; after
-#       backend restart + gateway restart (the gateway's recovery path:
-#       RUNNING -> QUEUED, partial metering discarded) the job completes
-#       exactly once with a clean token count
+#       backend restart + gateway restart, the gateway's ZDR recovery
+#       FAILS the in-flight job (its prompt was never persisted, so it
+#       can never be re-served) and charges nothing; a fresh
+#       resubmission of the same work completes, charged exactly once
 #   (e) gateway killed -9 and restarted -> the agent reconnects on its
 #       own and resumes pulling; a fresh job completes
+#
+# The gateway runs with STANDBY_PROVIDER_SECRET set for the whole run:
+# every agent -> gateway call must carry X-Provider-Secret (Fix E).
 #
 # Every assertion is named; the script exits non-zero on the first
 # mismatch. Logs: tools/e2e-evidence.log (this script), plus
@@ -62,6 +66,15 @@ DB_URL="postgresql://standby:standby@127.0.0.1:5432/standby_inference"
 ADMIN="Authorization: Bearer e2e-admin-token"
 GW_PID=""; MOCK_PID=""; AGENT_PID=""
 
+# The whole run is provider-secret gated (gateway Fix E): the gateway
+# boots with STANDBY_PROVIDER_SECRET set (exported here, inherited by
+# every start_gateway), and the agent — launched with the same
+# environment — must present X-Provider-Secret on every /internal/*
+# call. If the agent's header wiring regresses, phase 1 never sees a
+# provider register and the run fails there.
+PROV_SECRET="e2e-provider-secret"
+export STANDBY_PROVIDER_SECRET="$PROV_SECRET"
+
 cleanup() {
   for pid in "$AGENT_PID" "$MOCK_PID" "$GW_PID"; do
     [ -n "$pid" ] && { kill "$pid" 2>/dev/null || /bin/kill "$pid" 2>/dev/null || true; }
@@ -95,11 +108,26 @@ start_mock() {
   MOCK_PID=$!
   wait_http "$MOCK/health" 10 "mock backend boot"
 }
-metrics_field() { curl -s "$GW/internal/metrics" | json_field "d['$1']"; }
+metrics_field() { curl -s -H "X-Provider-Secret: $PROV_SECRET" "$GW/internal/metrics" | json_field "d['$1']"; }
 
 say "== 0. setup: python syntax, Postgres, gateway build =="
 python3 -m py_compile provider_agent.py mock_backend.py tools/e2e_client.py \
   || fail "python syntax"
+# Regression check (integration 2): a chat job's prompt is the
+# gateway's serialized messages array (Fix C) and must reach the
+# backend AS a messages array — wrapping it in one user message again
+# broke phase (a) on the first merged run.
+python3 - <<'PYEOF' || fail "job_messages unit check"
+import provider_agent as pa
+arr = '[{"role": "system", "content": "be terse"}, {"role": "user", "content": "hi"}]'
+msgs = pa.job_messages(arr)
+assert msgs == [{"role": "system", "content": "be terse"},
+                {"role": "user", "content": "hi"}], msgs
+assert pa.job_messages("plain prompt") == [{"role": "user", "content": "plain prompt"}]
+assert pa.job_messages('{"not": "messages"}') == [{"role": "user", "content": '{"not": "messages"}'}]
+assert pa.job_messages('[1, 2]') == [{"role": "user", "content": "[1, 2]"}]
+print("job_messages ok")
+PYEOF
 bash ../db/setup-local.sh >>"$LOG" 2>&1 || fail "db/setup-local.sh"
 PGPASSWORD=standby psql -h 127.0.0.1 -U standby -d postgres -v ON_ERROR_STOP=1 -q \
   -c "DROP DATABASE IF EXISTS standby_inference WITH (FORCE)" \
@@ -118,6 +146,10 @@ say "setup ok"
 
 say "== 1. boot gateway + mock backend + provider agent =="
 start_gateway
+CODE=$(curl -s -o /dev/null -w "%{http_code}" "$GW/internal/metrics")
+assert_eq "$CODE" "401" "metrics without the provider secret is refused (gateway Fix E)"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "X-Provider-Secret: wrong-secret" "$GW/internal/metrics")
+assert_eq "$CODE" "401" "metrics with the wrong provider secret is refused"
 start_mock
 STANDBY_GATEWAY_URL=$GW STANDBY_BACKEND_URL=$MOCK/v1 \
   STANDBY_PROVIDER_ID=provider-0-e2e STANDBY_HEARTBEAT_SECS=1 \
@@ -184,8 +216,14 @@ CACHED2=$(agent_job_field "$JOB2" cached_tokens)
 say "job $JOB1 cached_tokens=$CACHED1; job $JOB2 cached_tokens=$CACHED2"
 assert_eq "$CACHED1" "0" "cold prefix: first job reports 0 cached tokens"
 assert_ge "$CACHED2" 176 "warm prefix: second job reports the shared prefix as cached (>= 11 blocks x 16)"
+# The claim must also reach the GATEWAY's ledger view (cached_tokens
+# on /complete -> metrics cached_tokens_total): the agent once logged
+# the number without sending it, and the 0.1x cache pricing silently
+# never applied.
+CTOTAL=$(metrics_field cached_tokens_total)
+assert_ge "${CTOTAL:-0}" "$CACHED2" "gateway ingested the advisory cached tokens on /complete"
 
-say "== (d) backend dies mid-job: no completion; requeue completes it clean =="
+say "== (d) backend dies mid-job: no completion; ZDR recovery fails it; resubmission completes =="
 LEDGER_D0=$(metrics_field ledger_entries)
 curl -s -X POST "$MOCK/control/kill_after" -H "Content-Type: application/json" \
   -d '{"tokens": 3}' >/dev/null || fail "arming the mock kill switch"
@@ -208,16 +246,29 @@ say "job $JOBD abandoned by the agent, uncharged, still leased at the gateway"
 start_mock   # fresh backend (kill switch cleared with the dead process)
 kill9 "$GW_PID"
 start_gateway
-say "gateway restarted: its recovery returns RUNNING jobs to QUEUED (metering reset)"
-OUT=$(python3 tools/e2e_client.py waitjob "$GW" "$APIKEY" "$JOBD" 40) \
-  || fail "job $JOBD did not complete after requeue: $OUT"
+say "gateway restarted: ZDR recovery FAILS in-flight jobs (prompts are never persisted)"
+STATUS_D2=$(python3 tools/e2e_client.py job "$GW" "$APIKEY" "$JOBD" | json_field "d['status']")
+assert_eq "$STATUS_D2" "failed" "recovery fails the in-flight job by design (ZDR)"
+LEDGER_D2=$(metrics_field ledger_entries)
+assert_eq "$LEDGER_D2" "$LEDGER_D0" "the failed job was never charged"
+OUT=$(python3 tools/e2e_client.py job "$GW" "$APIKEY" "$JOBD"); say "$OUT"
+assert_eq "$(echo "$OUT" | json_field "d['value_cents']")" "0" "failed job carries zero value"
+# A fresh resubmission of the same work is a NEW job: it completes
+# through the (restarted) backend and is charged exactly once.
+JOBD2=$(python3 tools/e2e_client.py submit "$GW" "$APIKEY" deepseek-flash "$PROMPT_D" 24 \
+  | json_field "d['id']")
+[ -n "$JOBD2" ] && [ "$JOBD2" != "$JOBD" ] || fail "resubmission did not create a fresh job"
+OUT=$(python3 tools/e2e_client.py waitjob "$GW" "$APIKEY" "$JOBD2" 40) \
+  || fail "resubmitted job $JOBD2 did not complete: $OUT"
 say "$OUT"
 GTOK_D=$(echo "$OUT" | json_field "d['gateway_tokens']")
-assert_eq "$GTOK_D" "24" "requeued job charged exactly the clean re-run (24), not 24 + the 3 partial tokens"
+assert_eq "$GTOK_D" "24" "resubmitted job charged exactly the clean run (24), not 24 + the 3 partial tokens"
 RESULT_D=$(echo "$OUT" | json_field "d['result']")
 EXPECTED_D=$(python3 tools/e2e_client.py expected "$MOCK/v1" deepseek-v4.1-flash-1214 "$PROMPT_D" 24 \
   | json_field "d['content']")
-assert_eq "$RESULT_D" "$EXPECTED_D" "requeued job result == backend output"
+assert_eq "$RESULT_D" "$EXPECTED_D" "resubmitted job result == backend output"
+LEDGER_D3=$(metrics_field ledger_entries)
+assert_eq "$LEDGER_D3" "$((LEDGER_D0 + 1))" "exactly one ledger entry across death + failure + resubmission"
 
 say "== (e) gateway kill -9: agent reconnects and resumes on its own =="
 kill9 "$GW_PID"
