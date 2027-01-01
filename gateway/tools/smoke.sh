@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Standby smoke test (milestones 1+2): provision -> queue -> pull ->
-# stream -> ledger, then kill -9 and prove restart recovery.
+# Standby smoke test (milestones 1+2+2.5): provision -> queue -> pull ->
+# stream -> ledger, then kill -9 and prove restart recovery — all
+# against a real Postgres database (standby_smoke, dropped and
+# recreated fresh below; the gateway has no other store).
 # This is a deterministic CHECK, not a demo: every step asserts its
 # expected evidence and the script exits non-zero on the first mismatch.
 # (Hardened in milestone 1: a bare `wait` blocked on the server process
@@ -28,20 +30,26 @@ json_field() { python3 -c "import sys,json;print(json.load(sys.stdin)$1)"; }
 
 PORT=8795
 BASE=http://127.0.0.1:$PORT
-DATA="$PWD/tools/.smoke-data"
+SMOKE_URL="postgresql://standby:standby@127.0.0.1:5432/standby_smoke"
 ADMIN="Authorization: Bearer smoke-admin-token"
 SERVER_PID=""
+
+psql_admin() { PGPASSWORD=standby psql -h 127.0.0.1 -U standby -d postgres -v ON_ERROR_STOP=1 "$@"; }
+psql_smoke() { PGPASSWORD=standby psql -h 127.0.0.1 -U standby -d standby_smoke -v ON_ERROR_STOP=1 "$@"; }
+reset_smoke_db() {
+  psql_admin -q -c "DROP DATABASE IF EXISTS standby_smoke WITH (FORCE)" -c "CREATE DATABASE standby_smoke" >/dev/null     || fail "could not create the standby_smoke database (is Postgres up? run db/setup-local.sh)"
+}
 
 start_server() { # [snapshot_every]
   local snap="$1"
   if [ -n "$snap" ]; then
     STANDBY_PORT=$PORT STANDBY_HOLD_SECS=3 STANDBY_KEEPALIVE_SECS=1 \
-      STANDBY_TICK_SECS=3600 STANDBY_DATA_DIR="$DATA" \
+      STANDBY_TICK_SECS=3600 STANDBY_DATABASE_URL="$SMOKE_URL" \
       STANDBY_ADMIN_TOKEN=smoke-admin-token STANDBY_SNAPSHOT_EVERY="$snap" \
       ./standby_gateway >>"$LOG" 2>&1 &
   else
     STANDBY_PORT=$PORT STANDBY_HOLD_SECS=3 STANDBY_KEEPALIVE_SECS=1 \
-      STANDBY_TICK_SECS=3600 STANDBY_DATA_DIR="$DATA" \
+      STANDBY_TICK_SECS=3600 STANDBY_DATABASE_URL="$SMOKE_URL" \
       STANDBY_ADMIN_TOKEN=smoke-admin-token \
       ./standby_gateway >>"$LOG" 2>&1 &
   fi
@@ -63,7 +71,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -rf "$DATA"
+reset_smoke_db
 start_server ""
 say "== health =="
 OUT=$(curl -s "$BASE/health"); say "$OUT"
@@ -218,8 +226,11 @@ JOB6=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/j
 [ "$JOB6" = "6" ] || fail "expected job 6 after restarts (next_id persisted), got $JOB6"
 OUT=$(python3 tools/stub_provider.py "$BASE" 1) || fail "stub provider run 5"
 say "$OUT"
-[ -f "$DATA/snapshot.txt" ] || fail "snapshot.txt was not written at the tiny cadence"
-say "snapshot.txt present; events.log truncated by the snapshot"
+SNAP_ROWS=$(psql_smoke -tAc "SELECT count(*) FROM standby_snapshots") || fail "could not read standby_snapshots"
+[ "$SNAP_ROWS" -ge 1 ] || fail "no snapshot row was written at the tiny cadence"
+EV_LEFT=$(psql_smoke -tAc "SELECT count(*) FROM standby_events WHERE seq <= (SELECT max(seq) FROM standby_snapshots)") || fail "could not read standby_events"
+[ "$EV_LEFT" = "0" ] || fail "snapshot did not prune covered events ($EV_LEFT left)"
+say "standby_snapshots rows: $SNAP_ROWS; covered events pruned by the snapshot"
 kill_server
 start_server ""
 OUT=$(curl -s "$BASE/v1/queue/status" -H "$KEY"); say "$OUT"

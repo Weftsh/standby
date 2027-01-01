@@ -5,9 +5,11 @@
 #
 #   gateway/check.sh
 #
-# Steps: blood check -> blood test -> blood build -> tools/smoke.sh
-# Runnable from a clean checkout; the only prerequisites are the Blood
-# toolchain (~/.blood/bin/blood, v0.0.29), bash, curl and python3.
+# Steps: local Postgres (ensure + fresh test DB) -> blood check ->
+# blood test -> blood build -> tools/smoke.sh
+# Runnable from a clean checkout; prerequisites are the Blood toolchain
+# (~/.blood/bin/blood, v0.0.29), bash, curl, python3 — and Postgres,
+# which step 1 installs/starts via db/setup-local.sh if needed.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -20,17 +22,26 @@ else
   exit 1
 fi
 
-echo "== [1/4] blood check =="
+echo "== [1/5] local Postgres: ensure running + fresh standby_test =="
+bash ../db/setup-local.sh
+export STANDBY_TEST_DATABASE_URL="postgresql://standby:standby@127.0.0.1:5432/standby_test"
+export STANDBY_REQUIRE_DB=1
+PGPASSWORD=standby psql -h 127.0.0.1 -U standby -d postgres -v ON_ERROR_STOP=1 -q \
+  -c "DROP DATABASE IF EXISTS standby_test WITH (FORCE)" \
+  -c "CREATE DATABASE standby_test"
+PGPASSWORD=standby psql -h 127.0.0.1 -U standby -d standby_test -v ON_ERROR_STOP=1 -q -f ../db/schema.sql
+
+echo "== [2/5] blood check =="
 "$BLOOD" load .
 "$BLOOD" check
 
-echo "== [2/4] blood test =="
+echo "== [3/5] blood test =="
 "$BLOOD" test
 
-echo "== [3/4] blood build =="
+echo "== [4/5] blood build =="
 "$BLOOD" build
 
-echo "== [4/4] smoke test (provisioning, auth, round trip, kill -9 restart recovery) =="
+echo "== [5/5] smoke test (provisioning, auth, round trip, kill -9 restart recovery, Postgres) =="
 bash tools/smoke.sh
 
 echo "ALL CHECKS PASSED"
