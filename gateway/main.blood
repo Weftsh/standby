@@ -1361,9 +1361,10 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
                 // pruned after the retention TTL, or lost in a
                 // restart (content is never persisted, by design).
                 // The honest answer is 410, never a fabricated empty
-                // completion; resubmitting mints a fresh job (the
-                // store's dedupe no longer matches pruned jobs).
-                respond_error(mut c, "410 Gone", "job ${id} completed but its result is no longer retained (zero-retention policy); resubmit the request")
+                // completion and never a silent re-run: the same key
+                // keeps landing here, and a client that wants a fresh
+                // run sends a new Idempotency-Key.
+                respond_error(mut c, "410 Gone", "job ${id} completed but its result is no longer retained (zero-retention policy); resubmit with a new Idempotency-Key for a fresh run")
                 return
             }
             // reattach to a finished job: answer immediately

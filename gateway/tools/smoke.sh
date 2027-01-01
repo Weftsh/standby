@@ -22,6 +22,14 @@ assert_contains() { # haystack needle label
     *) fail "$3: expected to find [$2] in: $1" ;;
   esac
 }
+assert_quiet() { # haystack needle label — like assert_contains, but the
+  # haystack is never printed (phase 32's canary must stay out of this
+  # log as well as out of the durable record)
+  case "$1" in
+    *"$2"*) ;;
+    *) fail "$3 (content withheld from the log by design)" ;;
+  esac
+}
 expect_code() { # expected actual label
   [ "$1" = "$2" ] || fail "$3: expected HTTP $1, got $2"
 }
@@ -124,6 +132,23 @@ start_server_wh() { # start_server, plus the Stripe webhook secret + outbox data
     sleep 0.2
   done
   [ -n "$ready" ] || fail "server (webhook variant) did not come up on $BASE"
+}
+
+PROV_SECRET="smoke-provider-secret"
+start_server_prov() { # webhook secret + provider secret + outbox data dir (phases 33-35)
+  STANDBY_PORT=$PORT STANDBY_HOLD_SECS=3 STANDBY_KEEPALIVE_SECS=1 \
+    STANDBY_TICK_SECS=3600 STANDBY_DATABASE_URL="$SMOKE_URL" \
+    STANDBY_ADMIN_TOKEN=smoke-admin-token \
+    STANDBY_STRIPE_WEBHOOK_SECRET="$WH_SECRET" STANDBY_DATA_DIR="$DATA" \
+    STANDBY_PROVIDER_SECRET="$PROV_SECRET" \
+    ./standby_gateway >>"$LOG" 2>&1 &
+  SERVER_PID=$!
+  local ready=""
+  for i in $(seq 1 50); do
+    if curl -s --max-time 2 "$BASE/health" >/dev/null 2>&1; then ready=1; break; fi
+    sleep 0.2
+  done
+  [ -n "$ready" ] || fail "server (provider-secret variant) did not come up on $BASE"
 }
 
 start_server_fastlease() { # start_server, with a 3s provider job lease (phases 27-29)
@@ -242,6 +267,7 @@ expect_code 401 "$CODE" "revoked key rejected"
 say "== 9. queue status + metrics (pre-kill snapshot of truth) =="
 OUT=$(curl -s "$BASE/v1/queue/status" -H "$KEY"); say "$OUT"
 assert_contains "$OUT" '"jobs_done": 3' "queue jobs_done"
+assert_contains "$OUT" '"budget_cents": 35265' "standard-tier budget in cents (B = 0.8 x 242.45 / 0.55)"
 SERVED_CENTS=$(echo "$OUT" | json_field "['served_cents']")
 OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
 assert_contains "$OUT" '"jobs": 3' "metrics jobs"
@@ -274,37 +300,50 @@ OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
 assert_contains "$OUT" '"jobs": 5' "all jobs survive restart"
 assert_contains "$OUT" '"ledger_entries": 3' "ledger survives restart"
 OUT=$(curl -s "$BASE/v1/jobs/$JOB4" -H "$KEY"); say "$OUT"
-assert_contains "$OUT" '"status": "queued"' "queued job still queued after restart"
+assert_contains "$OUT" '"status": "failed"' "unfinished job $JOB4 FAILS on recovery (its prompt was never persisted — ZDR)"
 OUT=$(curl -s "$BASE/v1/jobs/$PULLED" -H "$KEY"); say "$OUT"
-assert_contains "$OUT" '"status": "queued"' "in-flight job requeued after restart (not lost, not stuck running)"
+assert_contains "$OUT" '"status": "failed"' "the pulled job FAILS on recovery too (not requeued: re-serving is impossible without the prompt)"
 
-say "== 12. reattach to a pre-crash completed job still answers =="
-OUT=$(curl -s -X POST "$BASE/v1/chat/completions" -H "$KEY" \
+say "== 12. reattach to a pre-crash completed job: 410, the result is gone by design =="
+# CHANGED EXPECTATION (Fix A): the pre-fix smoke expected the result
+# text to survive the restart. It cannot — content is never persisted
+# (that was the ZDR violation). The job's metadata survives; the
+# reattach gets a definitive 410 instead of the text.
+OUT=$(curl -s -i -X POST "$BASE/v1/chat/completions" -H "$KEY" \
   -H "Idempotency-Key: smoke-ns-1" -H "Content-Type: application/json" \
   -d '{"model": "deepseek-flash", "messages": [{"role": "user", "content": "say hi"}], "stream": false}')
 say "$OUT"
-assert_contains "$OUT" '"id": "chatcmpl-1"' "reattach after restart lands on job 1"
-assert_contains "$OUT" '"completion_tokens": 7' "completed result survives restart"
+assert_contains "$OUT" "410 Gone" "reattach after restart: result no longer retained"
+assert_contains "$OUT" "no longer retained" "410 explains the zero-retention policy"
 
-say "== 13. the two crash-surviving jobs now complete, charged once each =="
-OUT=$(python3 tools/stub_provider.py "$BASE" 2) || fail "stub provider run 4"
-say "$OUT"
+say "== 13. the failed jobs stay uncharged; fresh resubmissions complete, charged once each =="
 for J in $JOB4 $JOB5; do
   OUT=$(curl -s "$BASE/v1/jobs/$J" -H "$KEY"); say "$OUT"
-  assert_contains "$OUT" '"status": "completed"' "job $J completes after restart"
-  assert_contains "$OUT" '"gateway_tokens": 7' "job $J metered once"
+  assert_contains "$OUT" '"value_cents": 0' "crashed job $J was never charged"
+done
+JOB6=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" \
+  -d '{"model": "deepseek-flash", "prompt": "queued across the crash", "max_tokens": 64}' | json_field "['id']")
+JOB7=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" \
+  -d '{"model": "deepseek-flash", "prompt": "in flight across the crash", "max_tokens": 64}' | json_field "['id']")
+[ "$JOB6" = "6" ] && [ "$JOB7" = "7" ] || fail "expected fresh jobs 6 and 7, got $JOB6 and $JOB7"
+OUT=$(python3 tools/stub_provider.py "$BASE" 2) || fail "stub provider run 4"
+say "$OUT"
+for J in $JOB6 $JOB7; do
+  OUT=$(curl -s "$BASE/v1/jobs/$J" -H "$KEY"); say "$OUT"
+  assert_contains "$OUT" '"status": "completed"' "resubmitted job $J completes after restart"
+  assert_contains "$OUT" '"gateway_tokens": 7' "resubmitted job $J metered once"
 done
 OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
-assert_contains "$OUT" '"ledger_entries": 5' "ledger has exactly one entry per completed job"
+assert_contains "$OUT" '"ledger_entries": 5' "ledger has exactly one entry per completed job (the failed two have none)"
 OUT=$(curl -s "$BASE/v1/queue/status" -H "$KEY"); say "$OUT"
 assert_contains "$OUT" '"jobs_done": 5' "jobs_done after recovery completions"
 
 say "== 14. snapshot path: tiny snapshot cadence, kill -9, reboot =="
 kill_server
 start_server 3
-JOB6=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" \
+JOB8=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" \
   -d '{"model": "deepseek-flash", "prompt": "snapshot me", "max_tokens": 64}' | json_field "['id']")
-[ "$JOB6" = "6" ] || fail "expected job 6 after restarts (next_id persisted), got $JOB6"
+[ "$JOB8" = "8" ] || fail "expected job 8 after restarts (next_id persisted), got $JOB8"
 OUT=$(python3 tools/stub_provider.py "$BASE" 1) || fail "stub provider run 5"
 say "$OUT"
 SNAP_ROWS=$(psql_smoke -tAc "SELECT count(*) FROM standby_snapshots") || fail "could not read standby_snapshots"
@@ -316,11 +355,12 @@ kill_server
 start_server ""
 OUT=$(curl -s "$BASE/v1/queue/status" -H "$KEY"); say "$OUT"
 assert_contains "$OUT" '"jobs_done": 6' "jobs_done survives snapshot reboot"
-OUT=$(curl -s "$BASE/v1/jobs/$JOB6" -H "$KEY"); say "$OUT"
-assert_contains "$OUT" '"status": "completed"' "job 6 restored from snapshot"
-assert_contains "$OUT" '"gateway_tokens": 7' "job 6 result restored from snapshot"
+OUT=$(curl -s "$BASE/v1/jobs/$JOB8" -H "$KEY"); say "$OUT"
+assert_contains "$OUT" '"status": "completed"' "job 8 restored from snapshot"
+assert_contains "$OUT" '"gateway_tokens": 7' "job 8 metering restored from snapshot"
+assert_contains "$OUT" '"result": null' "job 8 result text is NOT in the snapshot (ZDR: counts + hashes only)"
 OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
-assert_contains "$OUT" '"jobs": 6' "metrics jobs after snapshot reboot"
+assert_contains "$OUT" '"jobs": 8' "metrics jobs after snapshot reboot"
 assert_contains "$OUT" '"ledger_entries": 6' "metrics ledger after snapshot reboot"
 
 say "== 15. stripe webhook: disabled without the secret -> 404 =="
@@ -353,6 +393,7 @@ assert_contains "$(cat "$DATA/outbox.jsonl")" "angle-a" "outbox records the angl
 say "deposit provisioned queue $WQ; key delivered via outbox (0600)"
 OUT=$(curl -s "$BASE/v1/queue/status" -H "Authorization: Bearer $OKEY"); say "$OUT"
 assert_contains "$OUT" "\"queue\": \"$WQ\"" "outbox key authenticates as the provisioned queue"
+assert_contains "$OUT" '"budget_cents": 28204' "deposit queue is FOUNDING tier (B = 0.8 x 193.90 / 0.55), not standard"
 OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
 assert_contains "$OUT" '"deposits": 1' "one deposit recorded"
 assert_contains "$OUT" '"queues": 3' "queues: smoke + other + the deposit queue"
@@ -585,10 +626,16 @@ say "$OUT"
 assert_contains "$OUT" '"ok": true' "slow provider completes normally"
 assert_contains "$OUT" '"gateway_tokens": 7' "slow provider job metered in full"
 
-say "== 29. advisory cached_tokens: metrics show the claim, accounting ignores it =="
+say "== 29. cached_tokens: priced at 10% of list, claim CAPPED at prompt_tokens =="
+# CHANGED EXPECTATIONS (Fix D / TRD 4.4): cached_tokens used to be a
+# raw advisory claim that accounting ignored entirely. Now the
+# EFFECTIVE count — the claim capped at the job's gateway-counted
+# prompt_tokens — is priced at 10% of list and is what metrics sum.
+# The honest job therefore needs a prompt at least as large as its
+# claim: 2000 gateway-counted tokens, claim 1234.
 SERVED_BEFORE=$(curl -s "$BASE/v1/queue/status" -H "$KEY" | json_field "['served_cents']")
-JOBC=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" \
-  -d '{"model": "deepseek-flash", "prompt": "cache honest", "max_tokens": 64}' | json_field "['id']")
+python3 -c "import json; print(json.dumps({'model': 'deepseek-flash', 'prompt': ' '.join(['w'] * 2000), 'max_tokens': 64}))" > "$DATA/bigprompt.json"
+JOBC=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" -d @"$DATA/bigprompt.json" | json_field "['id']")
 PULLED=$(curl -s -X POST "$BASE/internal/pull" -H "Content-Type: application/json" \
   -d '{"provider_id": "cache-honest", "models": ["deepseek-flash", "glm-5.3", "kimi-pro"]}' | json_field "['job_id']")
 [ "$PULLED" = "$JOBC" ] || fail "cache-honest pull leased job $PULLED, expected $JOBC"
@@ -597,9 +644,12 @@ assert_contains "$OUT" '"counted_total": 3' "honest cache job chunk"
 OUT=$(curl -s -X POST "$BASE/internal/jobs/$JOBC/complete" -H "Content-Type: application/json" -d '{"reported_tokens": 3, "cached_tokens": 1234}')
 say "$OUT"
 assert_contains "$OUT" '"gateway_tokens": 3' "honest cache job completes on gateway count"
+OUT=$(curl -s "$BASE/v1/jobs/$JOBC" -H "$KEY"); say "$OUT"
+assert_contains "$OUT" '"prompt_tokens": 2000' "gateway counted the 2000-token prompt at submission"
+assert_contains "$OUT" '"cached_tokens": 1234' "honest claim recorded in full (it fits the prompt)"
 OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
-assert_contains "$OUT" '"cached_tokens_total": 1234' "metrics expose the advisory cached total"
-assert_contains "$OUT" '"smoke": 1234' "metrics expose the advisory cached total per queue"
+assert_contains "$OUT" '"cached_tokens_total": 1234' "metrics expose the effective cached total"
+assert_contains "$OUT" '"smoke": 1234' "metrics expose the effective cached total per queue"
 JOBD=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" \
   -d '{"model": "deepseek-flash", "prompt": "cache liar", "max_tokens": 64}' | json_field "['id']")
 PULLED=$(curl -s -X POST "$BASE/internal/pull" -H "Content-Type: application/json" \
@@ -610,9 +660,163 @@ assert_contains "$OUT" '"counted_total": 2' "liar cache job chunk"
 OUT=$(curl -s -X POST "$BASE/internal/jobs/$JOBD/complete" -H "Content-Type: application/json" -d '{"reported_tokens": 999999, "cached_tokens": 999999999}')
 say "$OUT"
 assert_contains "$OUT" '"gateway_tokens": 2' "absurd cached claim does not change gateway metering"
+OUT=$(curl -s "$BASE/v1/jobs/$JOBD" -H "$KEY"); say "$OUT"
+assert_contains "$OUT" '"prompt_tokens": 2' "liar job prompt counted by the gateway"
+assert_contains "$OUT" '"cached_tokens": 2' "absurd claim CAPPED at the job's 2 prompt tokens"
 OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
-assert_contains "$OUT" '"cached_tokens_total": 1000001233' "advisory total is the sum of claims, nothing more"
+assert_contains "$OUT" '"cached_tokens_total": 1236' "effective total is 1234 + capped 2 — the raw 999999999 claim appears nowhere"
 SERVED_AFTER=$(curl -s "$BASE/v1/queue/status" -H "$KEY" | json_field "['served_cents']")
-[ "$SERVED_AFTER" = "$SERVED_BEFORE" ] || fail "served_cents moved under cached claims: $SERVED_BEFORE -> $SERVED_AFTER (both jobs are sub-cent at gateway value; the exact f64 invariant is pinned by the unit test)"
+[ "$SERVED_AFTER" = "$SERVED_BEFORE" ] || fail "served_cents moved unexpectedly: $SERVED_BEFORE -> $SERVED_AFTER (both jobs are sub-cent at gateway value; the exact f64 invariants are pinned by the unit tests)"
+
+say "== 30. chat completions: a 4-message conversation reaches the provider whole (Fix C) =="
+# The pre-fix handler kept only the first "content" field: the provider
+# would have seen just "be terse". The pull response below must carry
+# the canonical serialization of ALL FOUR messages, in order.
+curl -s --max-time 30 -X POST "$BASE/v1/chat/completions" -H "$KEY" \
+  -H "Idempotency-Key: smoke-mt-1" -H "Content-Type: application/json" \
+  -d '{"model": "deepseek-flash", "messages": [{"role": "system", "content": "be terse"}, {"role": "user", "content": "first question"}, {"role": "assistant", "content": "first answer"}, {"role": "user", "content": "second question"}], "stream": false}' > "$DATA/chat30.json" &
+CHAT_PID=$!
+sleep 1
+PULL=$(curl -s -X POST "$BASE/internal/pull" -H "Content-Type: application/json" \
+  -d '{"provider_id": "smoke-manual", "models": ["deepseek-flash", "glm-5.3", "kimi-pro"]}')
+say "$PULL"
+GOT_PROMPT=$(printf '%s' "$PULL" | json_field "['prompt']")
+EXPECT_PROMPT='[{"role": "system", "content": "be terse"}, {"role": "user", "content": "first question"}, {"role": "assistant", "content": "first answer"}, {"role": "user", "content": "second question"}]'
+[ "$GOT_PROMPT" = "$EXPECT_PROMPT" ] || fail "provider received a truncated or reordered conversation: $GOT_PROMPT"
+JOBM=$(printf '%s' "$PULL" | json_field "['job_id']")
+OUT=$(curl -s -X POST "$BASE/internal/jobs/$JOBM/chunk" -H "Content-Type: application/json" -d '{"text": "all four turns seen"}')
+assert_contains "$OUT" '"counted_total": 4' "multi-turn job chunk"
+OUT=$(curl -s -X POST "$BASE/internal/jobs/$JOBM/complete" -H "Content-Type: application/json" -d '{"reported_tokens": 4}')
+assert_contains "$OUT" '"ok": true' "multi-turn job completes"
+wait "$CHAT_PID" || fail "multi-turn chat request failed"
+OUT=$(cat "$DATA/chat30.json"); say "$OUT"
+assert_contains "$OUT" '"completion_tokens": 4' "multi-turn chat answers the client"
+assert_contains "$OUT" "all four turns seen" "multi-turn result delivered"
+
+say "== 31. input tokens are priced: a big-prompt job's value includes the prompt (Fix D) =="
+python3 -c "import json; print(json.dumps({'model': 'kimi-pro', 'prompt': ' '.join(['w'] * 20000), 'max_tokens': 64}))" > "$DATA/bigprompt31.json"
+JOBP=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" -d @"$DATA/bigprompt31.json" | json_field "['id']")
+PULLED=$(curl -s -X POST "$BASE/internal/pull" -H "Content-Type: application/json" \
+  -d '{"provider_id": "smoke-manual", "models": ["deepseek-flash", "glm-5.3", "kimi-pro"]}' | json_field "['job_id']")
+[ "$PULLED" = "$JOBP" ] || fail "big-prompt pull leased job $PULLED, expected $JOBP"
+OUT=$(curl -s -X POST "$BASE/internal/jobs/$JOBP/chunk" -H "Content-Type: application/json" -d '{"text": "one two three four five six seven"}')
+assert_contains "$OUT" '"counted_total": 7' "big-prompt job chunk"
+OUT=$(curl -s -X POST "$BASE/internal/jobs/$JOBP/complete" -H "Content-Type: application/json" -d '{"reported_tokens": 7, "cached_tokens": 5000}')
+assert_contains "$OUT" '"ok": true' "big-prompt job completes"
+OUT=$(curl -s "$BASE/v1/jobs/$JOBP" -H "$KEY"); say "$OUT"
+assert_contains "$OUT" '"prompt_tokens": 20000' "gateway counted the 20000-token prompt"
+assert_contains "$OUT" '"cached_tokens": 5000' "cached claim within the prompt recorded in full"
+# weighted = (20000-5000) + 7 + 0.1*5000 = 15507 tokens at kimi-pro
+# $9/1M = $0.139563 -> 14 cents. Completion alone would be 0 cents:
+# the 14 cents ARE the input pricing.
+assert_contains "$OUT" '"value_cents": 14' "job value prices prompt + completion + 10% cached (15507 weighted kimi tokens)"
+
+say "== 32. zero data retention: a canary prompt/result appears NOWHERE durable (Fix A) =="
+CANARY="ZDRCANARY-7f3a91-unique"
+JOBZ=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" \
+  -d "{\"model\": \"deepseek-flash\", \"prompt\": \"please echo $CANARY back\", \"max_tokens\": 64}" | json_field "['id']")
+# The pull response is deliberately NOT printed: it carries the prompt
+# (in memory only, by design) and this evidence log must stay
+# canary-free too — the assertions below never echo content either.
+PULLED=$(curl -s -X POST "$BASE/internal/pull" -H "Content-Type: application/json" \
+  -d '{"provider_id": "smoke-manual", "models": ["deepseek-flash", "glm-5.3", "kimi-pro"]}' | json_field "['job_id']")
+[ "$PULLED" = "$JOBZ" ] || fail "canary pull leased job $PULLED, expected $JOBZ"
+OUT=$(curl -s -X POST "$BASE/internal/jobs/$JOBZ/chunk" -H "Content-Type: application/json" -d "{\"text\": \"echo $CANARY done\"}")
+assert_contains "$OUT" '"counted_total": 3' "canary job chunk"
+OUT=$(curl -s -X POST "$BASE/internal/jobs/$JOBZ/complete" -H "Content-Type: application/json" -d '{"reported_tokens": 3}')
+assert_contains "$OUT" '"ok": true' "canary job completes"
+# While the result is inside its retention TTL it IS served — from memory
+OUT=$(curl -s "$BASE/v1/jobs/$JOBZ" -H "$KEY")
+assert_quiet "$OUT" "$CANARY" "in-memory result is served before pruning"
+# A snapshot cycle + restart must leave the canary NOWHERE durable
+kill_server
+start_server 1
+EV_HITS=$(psql_smoke -tAc "SELECT count(*) FROM standby_events WHERE body LIKE '%$CANARY%'")
+[ "$EV_HITS" = "0" ] || fail "canary found in standby_events ($EV_HITS rows)"
+SN_HITS=$(psql_smoke -tAc "SELECT count(*) FROM standby_snapshots WHERE state LIKE '%$CANARY%'")
+[ "$SN_HITS" = "0" ] || fail "canary found in standby_snapshots ($SN_HITS rows)"
+for d in "$DATA" ./data; do
+  if [ -d "$d" ] && grep -rqs "$CANARY" "$d"; then fail "canary found in gateway data files ($d)"; fi
+done
+say "canary absent from standby_events, standby_snapshots and gateway data files"
+OUT=$(curl -s "$BASE/v1/jobs/$JOBZ" -H "$KEY"); say "$OUT"
+assert_contains "$OUT" '"status": "completed"' "canary job metadata survives restart"
+assert_contains "$OUT" '"result": null' "canary job result is null after restart (content gone by design)"
+# And unfinished jobs at kill time FAIL on recovery (the documented
+# semantics: their prompts are gone by design, so they cannot be
+# re-served — the client sees a failure and retries fresh)
+JOBQ=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" \
+  -d '{"model": "deepseek-flash", "prompt": "still queued at the kill", "max_tokens": 64}' | json_field "['id']")
+JOBR=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" \
+  -d '{"model": "deepseek-flash", "prompt": "in flight at the kill", "max_tokens": 64}' | json_field "['id']")
+PULLED=$(curl -s -X POST "$BASE/internal/pull" -H "Content-Type: application/json" \
+  -d '{"provider_id": "smoke-manual", "models": ["deepseek-flash", "glm-5.3", "kimi-pro"]}' | json_field "['job_id']")
+{ [ "$PULLED" = "$JOBQ" ] || [ "$PULLED" = "$JOBR" ]; } || fail "pre-kill pull leased an unexpected job: $PULLED"
+kill_server
+start_server ""
+for J in $JOBQ $JOBR; do
+  OUT=$(curl -s "$BASE/v1/jobs/$J" -H "$KEY"); say "$OUT"
+  assert_contains "$OUT" '"status": "failed"' "job $J unfinished at kill -9 FAILS on recovery"
+done
+
+say "== 33. provider secret: /internal/* requires X-Provider-Secret when configured (Fix E) =="
+kill_server
+start_server_prov
+CODE=$(http_code -X POST "$BASE/internal/pull" -H "Content-Type: application/json" -d '{"provider_id": "p", "models": ["deepseek-flash"]}')
+expect_code 401 "$CODE" "pull without the provider secret"
+CODE=$(http_code -X POST "$BASE/internal/pull" -H "Content-Type: application/json" -H "X-Provider-Secret: wrong-secret" -d '{"provider_id": "p", "models": ["deepseek-flash"]}')
+expect_code 401 "$CODE" "pull with the wrong provider secret"
+CODE=$(http_code "$BASE/internal/metrics")
+expect_code 401 "$CODE" "metrics without the provider secret"
+CODE=$(http_code "$BASE/internal/metrics" -H "X-Provider-Secret: $PROV_SECRET")
+expect_code 200 "$CODE" "metrics with the provider secret"
+JOBE=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY" -H "Content-Type: application/json" \
+  -d '{"model": "deepseek-flash", "prompt": "secret handshake job", "max_tokens": 64}' | json_field "['id']")
+OUT=$(STANDBY_PROVIDER_SECRET="$PROV_SECRET" python3 tools/stub_provider.py "$BASE" 1) || fail "stub provider run (provider secret)"
+say "$OUT"
+assert_contains "$OUT" "pulled job $JOBE" "stub carrying the secret pulls the job"
+OUT=$(curl -s "$BASE/v1/jobs/$JOBE" -H "$KEY"); say "$OUT"
+assert_contains "$OUT" '"status": "completed"' "job completes behind the provider-secret gate"
+
+say "== 34. refunds revoke: charge.refunded kills the deposit queue's key (Fix F) =="
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" \
+  --event-id evt_smoke_6 --session-id cs_test_smoke_6 --payment-intent pi_smoke_6 --email third@example.com --ref angle-c)
+say "$OUT"
+assert_contains "$OUT" "HTTP 200" "third deposit accepted"
+OKEY3=$(tail -1 "$DATA/outbox.jsonl" | json_field "['api_key']")
+[ -n "$OKEY3" ] || fail "third deposit wrote no outbox key"
+CODE=$(http_code "$BASE/v1/queue/status" -H "Authorization: Bearer $OKEY3")
+expect_code 200 "$CODE" "third deposit key works before the refund"
+OUT=$(curl -s "$BASE/internal/metrics" -H "X-Provider-Secret: $PROV_SECRET"); say "$OUT"
+assert_contains "$OUT" '"deposits": 3' "third deposit recorded"
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" \
+  --type charge.refunded --event-id evt_smoke_7 --charge-id ch_smoke_6 --payment-intent pi_smoke_6)
+say "$OUT"
+assert_contains "$OUT" "HTTP 200" "refund event accepted"
+assert_contains "$OUT" '"refunded":' "refund matched the deposit and names the revoked queue"
+CODE=$(http_code "$BASE/v1/queue/status" -H "Authorization: Bearer $OKEY3")
+expect_code 401 "$CODE" "refunded deposit's key is revoked"
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" \
+  --type charge.refunded --event-id evt_smoke_7 --charge-id ch_smoke_6 --payment-intent pi_smoke_6)
+say "$OUT"
+assert_contains "$OUT" '"duplicate": true' "refund redelivery is a seen-duplicate no-op"
+CODE=$(http_code "$BASE/v1/queue/status" -H "Authorization: Bearer $OKEY3")
+expect_code 401 "$CODE" "key stays revoked after refund redelivery"
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" \
+  --type charge.refunded --event-id evt_smoke_8 --charge-id ch_other --payment-intent pi_unknown_9)
+say "$OUT"
+assert_contains "$OUT" '"ignored": "refund unmatched"' "a refund for an unknown payment intent is acknowledged and ignored"
+
+say "== 35. admin provisioning tiers: founding gets the founding budget, default is standard (Fix B) =="
+OUT=$(curl -s -X POST "$BASE/admin/queues" -H "$ADMIN" -H "Content-Type: application/json" -d '{"id": "founding-q", "tier": "founding"}'); say "$OUT"
+assert_contains "$OUT" '"tier": "founding"' "admin founding provisioning echoes the tier"
+FKEY=$(echo "$OUT" | json_field "['api_key']")
+OUT=$(curl -s "$BASE/v1/queue/status" -H "Authorization: Bearer $FKEY"); say "$OUT"
+assert_contains "$OUT" '"budget_cents": 28204' "admin founding queue budget is the founding B"
+OUT=$(curl -s -X POST "$BASE/admin/queues" -H "$ADMIN" -H "Content-Type: application/json" -d '{"id": "standard-q"}'); say "$OUT"
+assert_contains "$OUT" '"tier": "standard"' "admin default tier is standard"
+SKEY=$(echo "$OUT" | json_field "['api_key']")
+OUT=$(curl -s "$BASE/v1/queue/status" -H "Authorization: Bearer $SKEY"); say "$OUT"
+assert_contains "$OUT" '"budget_cents": 35265' "admin standard queue budget is the standard B"
 
 say "== smoke done: ALL ASSERTIONS PASSED =="

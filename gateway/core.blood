@@ -296,15 +296,14 @@ pub fn store_submit(mut s: Store, queue_id: str, model: str, prompt: str, max_to
 pub fn store_submit_hashed(mut s: Store, queue_id: str, model: str, prompt: str, max_tokens: u64, idem_key: str, prompt_hash: str, prompt_tokens: u64) -> u64 {
     if idem_key.len() > 0 {
         for i in 0..s.jobs.len() {
-            // Dedupe matches only a job that can still serve a
-            // reattach: not FAILED, and not DONE with its result
-            // already pruned (retention) — reattaching to a pruned
-            // job would 410 forever, so a resubmission with the same
-            // key must mint a fresh job instead.
-            let j = s.jobs[i]
-            let servable = j.state != JOB_FAILED && !(j.state == JOB_DONE && j.result_dropped)
-            if j.queue_id == queue_id && j.idem_key == idem_key && servable {
-                return j.id
+            // Dedupe: same key = same operation. A FAILED job never
+            // matches (it produced nothing; the retry is a new job).
+            // A DONE job matches even after its result was pruned —
+            // the HTTP layer answers that reattach with a definitive
+            // 410 rather than silently re-running (and re-charging)
+            // a job the client already paid for once.
+            if s.jobs[i].queue_id == queue_id && s.jobs[i].idem_key == idem_key && s.jobs[i].state != JOB_FAILED {
+                return s.jobs[i].id
             }
         }
     }
@@ -1340,10 +1339,11 @@ test "retention: prompt dies at completion; result dies at completion + TTL" {
     assert store_prune_content(mut s, 999999) == 0
     assert s.ledger.len() == 1
     assert s.ledger[0].tokens == 3
-    // and the pruned job no longer traps its idempotency key: a
-    // resubmission with the same key mints a fresh job instead of
-    // reattaching to a result that no longer exists
+    // the pruned job still owns its idempotency key: a resubmission
+    // with the same key lands on the SAME job (whose reattach the
+    // HTTP layer answers 410) — never a silent re-run that would
+    // charge the queue twice for one logical request
     let again = store_submit(mut s, "q", "deepseek-flash", "secret prompt words", 100, "k-ret")
-    assert again != id
-    assert s.jobs[store_job_index(s, again)].state == JOB_QUEUED
+    assert again == id
+    assert s.jobs.len() == 1
 }
