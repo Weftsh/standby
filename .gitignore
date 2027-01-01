@@ -2,3 +2,4 @@
 gateway/standby_gateway
 gateway/data/
 gateway/tools/.smoke-data/
+gateway/tools/.smoke-flow
