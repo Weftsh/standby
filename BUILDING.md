@@ -58,6 +58,21 @@ portal/           customer portal pages (static skeletons, sample data)
   portal.css/js     shared styling + placeholder-action toasts
   INVENTORY.md      the content contract the pages were built from
   DESIGN-REPORT.md  the unslop pass report for the portal pages
+inference/        the inference service (Provider #0) — standalone
+                  serving-side component; integrates with the gateway
+                  ONLY through the provider pull protocol (TRD §1
+                  principle #4). Python 3 stdlib only.
+  provider_agent.py the provider agent: heartbeat telemetry, pull =
+                  claim, streaming execution against the local
+                  SGLang/vLLM backend, chunk forwarding (gateway meters)
+  mock_backend.py   deterministic OpenAI-compatible backend for dev on
+                  GPU-less machines (explicit prefix-cache model;
+                  e2e only, never production)
+  tools/e2e_client.py  client helper driven by the check
+  check.sh          this component's verify entry point (see
+                  "Inference service" below)
+  README.md         protocol contract, config table, GPU-droplet
+                  deployment recipe (SGLang launch, snapshot, warm pool)
 ```
 
 ## Database (milestones 2 + 2.5)
@@ -350,3 +365,50 @@ their footers say so — and only the login flow is real: the sign-in
 buttons link `/auth/github/start` and `/auth/google/start` on the
 same origin. Wiring the dashboard/settings pages to live data is
 later work.
+
+## Inference service (Provider #0)
+
+`inference/` is the house inference service (TRD §1 principle #4,
+§4.3, §4.4): a standalone component that integrates with the gateway
+only through the provider pull protocol — heartbeat, pull, chunk,
+complete. It shares no database and no code with the gateway; the
+gateway could be replaced, or this service sold separately, without
+either side noticing.
+
+- `provider_agent.py` runs beside the serving backend (SGLang
+  preferred — RadixAttention prefix caching is a §4.4 conformance
+  requirement — or vLLM) on the GPU box. It pulls only when the
+  backend health check passes and a local concurrency slot is free,
+  passes the gateway's prompt to the backend byte-for-byte (no
+  re-templating — §4.4 prefix discipline), forwards chunks as they
+  arrive (the gateway meters them itself), and reports the backend's
+  usage as advisory only. Backend death mid-job = abandon, never
+  complete; gateway loss = abandon and keep heartbeating.
+- `mock_backend.py` stands in for SGLang/vLLM in development: a
+  deterministic OpenAI-compatible streaming backend with an explicit
+  block prefix-cache model. E2E only.
+- Verify: `inference/check.sh` boots Postgres, the real gateway, the
+  mock backend, and the agent, and asserts the full path end-to-end —
+  streaming + non-streaming completions with gateway-side metering,
+  cached-token advisory telemetry on a repeated prefix, backend death
+  mid-job (no completion; gateway-restart requeue completes it with a
+  clean count), and gateway kill -9 (agent reconnects and resumes).
+- Two protocol gaps found while building it are recorded in
+  `inference/README.md`: the gateway has no lease-expiry yet (TRD
+  §2.2 specifies one; today recovery happens on gateway restart), and
+  `/complete` has no per-job cached-token field (§4.4) — the agent
+  reports cached tokens in its log + heartbeat aggregates until the
+  gateway grows one.
+
+## Product decisions (2027-01-01)
+
+- **OAuth is ON HOLD.** Portal OAuth login was built and integrated
+  at milestone 3 (GitHub + Google, PKCE, Postgres section-2 tables)
+  and stays as-is; there will be no live OAuth app registrations and
+  no further OAuth work until Lundin resumes it.
+- **Email delivery will use Postmark over SMTP, the Weft way.**
+  When email is wired at deploy time — API-key delivery for
+  Stripe-provisioned queues and the weekly depositor updates — it
+  goes through Postmark via SMTP with `WEFT_SMTP_URL`-style
+  configuration, following Weft's own email decision, replacing the
+  dev outbox file (`outbox.jsonl`) at that point.
