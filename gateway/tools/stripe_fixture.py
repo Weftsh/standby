@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Stripe webhook testing double for the Standby gateway smoke test.
+
+Builds a checkout.session.completed event in the shape Stripe delivers
+(session under data.object, product inside line_items price), signs it
+exactly the way Stripe does — HMAC-SHA256 over "<t>.<raw body>" with
+the webhook secret, header "t=<t>,v1=<hex>" — and POSTs it to the
+gateway's /webhooks/stripe.
+
+Variants for the negative cases:
+  --tamper-body   change amount_total AFTER signing (signature breaks)
+  --tamper-sig    flip one hex digit of the signature
+  --age N         sign with timestamp N seconds in the past (staleness)
+  --product ID    put a different product in the line item
+  --type TYPE     send a different event type
+  --no-ref        omit client_reference_id (buyer without an angle tag)
+  --no-custom-fields  omit the checkout answers
+
+Prints "HTTP <status>" followed by the response body. Local fixtures
+only — this tool never talks to Stripe.
+"""
+import argparse
+import hashlib
+import hmac
+import json
+import sys
+import time
+import urllib.request
+import urllib.error
+
+
+def build_event(args):
+    session = {
+        "id": args.session_id,
+        "object": "checkout.session",
+        "amount_total": args.amount,
+        "currency": args.currency,
+        "customer_details": {"email": args.email, "name": "Smoke Buyer"},
+        "payment_status": "paid",
+        "status": "complete",
+        "mode": "payment",
+        "metadata": {},
+        "line_items": {
+            "object": "list",
+            "data": [
+                {
+                    "id": "li_1",
+                    "amount_total": args.amount,
+                    "currency": args.currency,
+                    "price": {
+                        "id": "price_1",
+                        "product": args.product,
+                        "unit_amount": args.amount,
+                        "currency": args.currency,
+                    },
+                }
+            ],
+        },
+    }
+    if args.ref is not None:
+        session["client_reference_id"] = args.ref
+    if not args.no_custom_fields:
+        session["custom_fields"] = [
+            {
+                "key": "queues",
+                "label": {"type": "custom", "custom": "How many queues?"},
+                "type": "dropdown",
+                "dropdown": {"value": "1"},
+            },
+            {
+                "key": "model",
+                "label": {"type": "custom", "custom": "Primary model you need"},
+                "type": "text",
+                "text": {"value": "deepseek"},
+            },
+        ]
+    return {
+        "id": args.event_id,
+        "object": "event",
+        "api_version": "2024-06-20",
+        "created": int(time.time()),
+        "type": args.type,
+        "livemode": False,
+        "data": {"object": session},
+    }
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--url", required=True, help="webhook endpoint URL")
+    p.add_argument("--secret", required=True, help="webhook signing secret")
+    p.add_argument("--event-id", default="evt_smoke_1")
+    p.add_argument("--session-id", default="cs_test_smoke_1")
+    p.add_argument("--type", default="checkout.session.completed")
+    p.add_argument("--product", default="prod_Vv1006Q5ezbk8u")
+    p.add_argument("--email", default="buyer@example.com")
+    p.add_argument("--ref", default="angle-a")
+    p.add_argument("--no-ref", action="store_true")
+    p.add_argument("--amount", type=int, default=5000)
+    p.add_argument("--currency", default="usd")
+    p.add_argument("--age", type=int, default=0,
+                   help="sign with a timestamp this many seconds old")
+    p.add_argument("--tamper-body", action="store_true")
+    p.add_argument("--tamper-sig", action="store_true")
+    p.add_argument("--no-custom-fields", action="store_true")
+    args = p.parse_args()
+    if args.no_ref:
+        args.ref = None
+
+    body = json.dumps(build_event(args), separators=(",", ":")).encode()
+    t = int(time.time()) - args.age
+    sig = hmac.new(args.secret.encode(), b"%d." % t + body,
+                   hashlib.sha256).hexdigest()
+    if args.tamper_sig:
+        sig = ("0" if sig[0] != "0" else "1") + sig[1:]
+    send_body = body
+    if args.tamper_body:
+        # mutate after signing: the signature no longer covers the body
+        send_body = body.replace(b'"amount_total":5000',
+                                 b'"amount_total":6000', 1)
+        if send_body == body:
+            print("fixture error: tamper target not found in body",
+                  file=sys.stderr)
+            return 2
+    req = urllib.request.Request(
+        args.url,
+        data=send_body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Stripe-Signature": "t=%d,v1=%s" % (t, sig),
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            print("HTTP %d" % resp.status)
+            print(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        print("HTTP %d" % e.code)
+        print(e.read().decode())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

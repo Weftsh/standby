@@ -53,6 +53,30 @@ start_server() { # [snapshot_every]
   done
   [ -n "$ready" ] || fail "server did not come up on $BASE"
 }
+WH_SECRET="whsec_smoke_secret"
+start_server_wh() { # same as start_server, plus the Stripe webhook secret
+  local snap="$1"
+  if [ -n "$snap" ]; then
+    STANDBY_PORT=$PORT STANDBY_HOLD_SECS=3 STANDBY_KEEPALIVE_SECS=1 \
+      STANDBY_TICK_SECS=3600 STANDBY_DATA_DIR="$DATA" \
+      STANDBY_ADMIN_TOKEN=smoke-admin-token STANDBY_SNAPSHOT_EVERY="$snap" \
+      STANDBY_STRIPE_WEBHOOK_SECRET="$WH_SECRET" \
+      ./standby_gateway >>"$LOG" 2>&1 &
+  else
+    STANDBY_PORT=$PORT STANDBY_HOLD_SECS=3 STANDBY_KEEPALIVE_SECS=1 \
+      STANDBY_TICK_SECS=3600 STANDBY_DATA_DIR="$DATA" \
+      STANDBY_ADMIN_TOKEN=smoke-admin-token \
+      STANDBY_STRIPE_WEBHOOK_SECRET="$WH_SECRET" \
+      ./standby_gateway >>"$LOG" 2>&1 &
+  fi
+  SERVER_PID=$!
+  local ready=""
+  for i in $(seq 1 50); do
+    if curl -s --max-time 2 "$BASE/health" >/dev/null 2>&1; then ready=1; break; fi
+    sleep 0.2
+  done
+  [ -n "$ready" ] || fail "server (webhook variant) did not come up on $BASE"
+}
 kill_server() { # hard kill: recovery must not depend on graceful shutdown
   /bin/kill -9 "$SERVER_PID" 2>/dev/null || kill -9 "$SERVER_PID" 2>/dev/null || true
   wait "$SERVER_PID" 2>/dev/null || true
@@ -230,5 +254,100 @@ assert_contains "$OUT" '"gateway_tokens": 7' "job 6 result restored from snapsho
 OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
 assert_contains "$OUT" '"jobs": 6' "metrics jobs after snapshot reboot"
 assert_contains "$OUT" '"ledger_entries": 6' "metrics ledger after snapshot reboot"
+
+say "== 15. stripe webhook: disabled without the secret -> 404 =="
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret anything --event-id evt_smoke_0)
+say "$OUT"
+assert_contains "$OUT" "HTTP 404" "webhook route is 404 when STANDBY_STRIPE_WEBHOOK_SECRET is unset"
+[ ! -e "$DATA/outbox.jsonl" ] || fail "outbox exists before any deposit"
+
+say "== 16. stripe webhook: a signed deposit provisions a queue end-to-end =="
+kill_server
+start_server_wh ""
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" \
+  --event-id evt_smoke_1 --email buyer@example.com --ref angle-a)
+say "$OUT"
+assert_contains "$OUT" "HTTP 200" "valid signed deposit accepted"
+assert_contains "$OUT" '"received": true' "deposit acknowledged"
+WQ=$(echo "$OUT" | tail -1 | json_field "['queue']")
+[ -n "$WQ" ] || fail "webhook response carried no queue id"
+[ -f "$DATA/outbox.jsonl" ] || fail "outbox.jsonl was not written"
+MODE=$(stat -c %a "$DATA/outbox.jsonl")
+[ "$MODE" = "600" ] || fail "outbox.jsonl mode is $MODE, expected 600"
+OLINES=$(wc -l < "$DATA/outbox.jsonl")
+[ "$OLINES" = "1" ] || fail "outbox has $OLINES lines, expected 1"
+OKEY=$(head -1 "$DATA/outbox.jsonl" | json_field "['api_key']")
+OQ=$(head -1 "$DATA/outbox.jsonl" | json_field "['queue']")
+[ "$OQ" = "$WQ" ] || fail "outbox queue $OQ != response queue $WQ"
+case "$OKEY" in sk-standby-*) ;; *) fail "outbox key has unexpected shape: $OKEY" ;; esac
+assert_contains "$(cat "$DATA/outbox.jsonl")" "buyer@example.com" "outbox records the buyer email"
+assert_contains "$(cat "$DATA/outbox.jsonl")" "angle-a" "outbox records the angle tag"
+say "deposit provisioned queue $WQ; key delivered via outbox (0600)"
+OUT=$(curl -s "$BASE/v1/queue/status" -H "Authorization: Bearer $OKEY"); say "$OUT"
+assert_contains "$OUT" "\"queue\": \"$WQ\"" "outbox key authenticates as the provisioned queue"
+OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
+assert_contains "$OUT" '"deposits": 1' "one deposit recorded"
+assert_contains "$OUT" '"queues": 3' "queues: smoke + other + the deposit queue"
+
+say "== 17. stripe webhook: redelivery of the same event provisions nothing twice =="
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" \
+  --event-id evt_smoke_1 --email buyer@example.com --ref angle-a)
+say "$OUT"
+assert_contains "$OUT" "HTTP 200" "redelivery acknowledged"
+assert_contains "$OUT" '"duplicate": true' "redelivery recognised as duplicate"
+OLINES=$(wc -l < "$DATA/outbox.jsonl")
+[ "$OLINES" = "1" ] || fail "redelivery wrote a second outbox line"
+OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
+assert_contains "$OUT" '"deposits": 1' "redelivery recorded no second deposit"
+assert_contains "$OUT" '"queues": 3' "redelivery provisioned no second queue"
+
+say "== 18. stripe webhook: bad signature / stale / wrong product / other type =="
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" --event-id evt_smoke_2 --tamper-body)
+say "$OUT"
+assert_contains "$OUT" "HTTP 400" "body tampered after signing -> 400"
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" --event-id evt_smoke_2 --tamper-sig)
+say "$OUT"
+assert_contains "$OUT" "HTTP 400" "tampered signature -> 400"
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret whsec_wrong_secret --event-id evt_smoke_2)
+say "$OUT"
+assert_contains "$OUT" "HTTP 400" "wrong secret -> 400"
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" --event-id evt_smoke_2 --age 3600)
+say "$OUT"
+assert_contains "$OUT" "HTTP 400" "timestamp an hour old -> 400 (replay window closed)"
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" --event-id evt_smoke_3 --product prod_someone_else)
+say "$OUT"
+assert_contains "$OUT" "HTTP 200" "wrong product is acknowledged, not retried"
+assert_contains "$OUT" '"ignored": "product"' "wrong product ignored"
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" --event-id evt_smoke_4 --type payment_intent.succeeded)
+say "$OUT"
+assert_contains "$OUT" "HTTP 200" "other event types are acknowledged"
+OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
+assert_contains "$OUT" '"deposits": 1' "no negative case recorded a deposit"
+assert_contains "$OUT" '"queues": 3' "no negative case provisioned a queue"
+OLINES=$(wc -l < "$DATA/outbox.jsonl")
+[ "$OLINES" = "1" ] || fail "a negative case wrote to the outbox"
+
+say "== 19. stripe webhook: deposits survive kill -9; redelivery stays deduped =="
+kill_server
+start_server_wh ""
+OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
+assert_contains "$OUT" '"deposits": 1' "deposit record survives restart"
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" \
+  --event-id evt_smoke_1 --email buyer@example.com --ref angle-a)
+say "$OUT"
+assert_contains "$OUT" '"duplicate": true' "redelivery after restart still deduped (seen marker persisted)"
+OLINES=$(wc -l < "$DATA/outbox.jsonl")
+[ "$OLINES" = "1" ] || fail "redelivery after restart wrote a second outbox line"
+OUT=$(curl -s "$BASE/v1/queue/status" -H "Authorization: Bearer $OKEY"); say "$OUT"
+assert_contains "$OUT" "\"queue\": \"$WQ\"" "deposit queue key still authenticates after restart"
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" \
+  --event-id evt_smoke_5 --session-id cs_test_smoke_5 --email second@example.com --ref angle-b)
+say "$OUT"
+assert_contains "$OUT" "HTTP 200" "a fresh deposit still provisions after restart"
+OLINES=$(wc -l < "$DATA/outbox.jsonl")
+[ "$OLINES" = "2" ] || fail "second deposit did not append its outbox line"
+OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
+assert_contains "$OUT" '"deposits": 2' "second deposit recorded after restart"
+assert_contains "$OUT" '"queues": 4' "second deposit provisioned its queue"
 
 say "== smoke done: ALL ASSERTIONS PASSED =="
