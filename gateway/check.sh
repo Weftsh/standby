@@ -30,7 +30,7 @@ echo "== [2/4] blood test =="
 echo "== [3/4] blood build =="
 "$BLOOD" build
 
-echo "== [4/4] smoke test (provisioning, auth, round trip, kill -9 restart recovery) =="
+echo "== [4/4] smoke test (provisioning, auth, round trip, kill -9 restart recovery, OAuth e2e vs mock provider) =="
 bash tools/smoke.sh
 
 echo "ALL CHECKS PASSED"

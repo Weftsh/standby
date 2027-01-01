@@ -747,6 +747,40 @@ fn client_recv(fd: std.os.Fd, mut into: std.bytes.Bytes) -> IoStep needs { std.s
     }
 }
 
+// Content-Length of a raw HTTP response, or std.u64.MAX if the header
+// block is incomplete or carries none.
+fn ocontent_length(text: str) -> u64 {
+    let lower = std.text.ascii_lower_str(text)
+    let at = lower.find("content-length:") ?? std.u64.MAX
+    if at == std.u64.MAX {
+        return std.u64.MAX
+    }
+    let rest = lower[at + 15..lower.len()].trim()
+    let digits: u64 = 0
+    while digits < rest.len() && rest.byte(digits) >= 48 && rest.byte(digits) <= 57 {
+        digits += 1
+    }
+    if digits == 0 {
+        return std.u64.MAX
+    }
+    std.num.parse_u64(rest[0..digits]) ?? std.u64.MAX
+}
+
+// True once the header block is in and the body has reached its
+// Content-Length — a keep-alive provider must not stall the client
+// until the deadline just because it holds the socket open.
+fn oresponse_complete(text: str) -> bool {
+    let hend = text.find("\r\n\r\n") ?? std.u64.MAX
+    if hend == std.u64.MAX {
+        return false
+    }
+    let cl = ocontent_length(text)
+    if cl == std.u64.MAX {
+        return false
+    }
+    text.len() - (hend + 4) >= cl
+}
+
 // One blocking-with-deadline HTTP/1.1 request over raw TCP. See the
 // file header: plain http only (HTTPS-SWAP), inline in the reactor.
 pub fn http_request(method: str, url: str, headers: Vec<str>, body: str) -> HttpResult needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
@@ -800,6 +834,9 @@ pub fn http_request(method: str, url: str, headers: Vec<str>, body: str) -> Http
         }
         let st = client_recv(fd, mut resp)
         if st.kind == 0 {
+            if oresponse_complete(resp.to_str() ?? "") {
+                break
+            }
             continue
         } else if st.kind == 1 {
             std.sys.Clock.sleep(std.time.millis(10))
@@ -887,6 +924,17 @@ pub struct IdentityResult {
 
 fn ident(subject: str, email: str, verified: bool) -> ProviderIdentity {
     ProviderIdentity { subject: subject.clone(), email: email.clone(), email_verified: verified, display_name: "Test Person" }
+}
+
+test "oauth: http response completeness honors Content-Length (no keep-alive stall)" {
+    // Regression guard for the provider-client read loop: without this
+    // check, a keep-alive provider that never closes the socket would
+    // stall every login until the 10s deadline.
+    assert !oresponse_complete("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+    assert oresponse_complete("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
+    assert oresponse_complete("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcdef")
+    assert !oresponse_complete("HTTP/1.1 200 OK\r\n\r\nabc")
+    assert !oresponse_complete("HTTP/1.1 200 OK\r\nContent-Length: 3")
 }
 
 test "oauth: PKCE challenge matches the RFC 7636 test vector" {

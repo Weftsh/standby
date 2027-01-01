@@ -22,6 +22,10 @@ namespace standby_gateway
 //   GET  /internal/metrics      ledger + solvency snapshot
 //   POST /admin/queues          provision a queue -> API key, shown ONCE
 //   POST /admin/queues/{id}/revoke    revoke a queue's API key
+//   GET  /auth/{provider}/start     OAuth login start (milestone 3)
+//   GET  /auth/{provider}/callback  OAuth callback -> session cookie
+//   POST /auth/logout               revoke the caller's session
+//   GET  /portal/me                 session-guarded: user + memberships
 //   GET  /health
 //
 // Milestone 2: state is durable (persist.blood — event log + snapshots
@@ -243,6 +247,112 @@ fn cents(v: f64) -> u64 {
     (v * 100.0 + 0.5).to_u64()
 }
 
+// ---------- cookies, query strings, redirect responses (OAuth) ----------
+
+fn cookie_value(req: str, name: str) -> str {
+    let all = header_value(req, "cookie")
+    if all.len() == 0 {
+        return ""
+    }
+    let parts = split_on(all, 59) // ';'
+    let prefix = "${name}="
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.starts_with(prefix) {
+            return p[prefix.len()..p.len()].clone()
+        }
+    }
+    ""
+}
+
+fn hex_val(c: u8) -> u64 {
+    if c >= 48 && c <= 57 {
+        return (c - 48).to_u64()
+    }
+    if c >= 65 && c <= 70 {
+        return (c - 55).to_u64()
+    }
+    if c >= 97 && c <= 102 {
+        return (c - 87).to_u64()
+    }
+    99
+}
+
+fn pct_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 37 && i + 2 < s.len() {
+            let h = hex_val(s.byte(i + 1))
+            let l = hex_val(s.byte(i + 2))
+            if h < 16 && l < 16 {
+                out.push_byte((h * 16 + l).to_u8())
+                i += 3
+            } else {
+                out.push_byte(c)
+                i += 1
+            }
+        } else if c == 43 {
+            out.push_byte(32)
+            i += 1
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// One query parameter from the request line ("GET /path?a=1&b=2 HTTP/1.1").
+fn query_param(req: str, name: str) -> str {
+    let eol = find_sub(req, "\r\n")
+    let line = if eol == std.u64.MAX { req.clone() } else { req[0..eol].clone() }
+    let q = find_sub(line, "?")
+    if q == std.u64.MAX {
+        return ""
+    }
+    let qs = line[q + 1..line.len()]
+    let parts = split_on(qs, 38) // '&'
+    let prefix = "${name}="
+    for i in 0..parts.len() {
+        if parts[i].starts_with(prefix) {
+            let raw = parts[i][prefix.len()..parts[i].len()]
+            let sp = find_sub(raw, " ")
+            let v = if sp == std.u64.MAX { raw } else { raw[0..sp] }
+            return pct_decode(v)
+        }
+    }
+    ""
+}
+
+fn respond_redirect(mut c: Conn, location: str, cookies: Vec<str>) {
+    push_str(mut c.outbox, "HTTP/1.1 302 Found\r\nLocation: ${location}\r\n")
+    for i in 0..cookies.len() {
+        push_str(mut c.outbox, "Set-Cookie: ${cookies[i]}\r\n")
+    }
+    push_str(mut c.outbox, "Content-Length: 0\r\nConnection: close\r\n\r\n")
+    c.phase = 2
+}
+
+fn respond_json_cookie(mut c: Conn, status: str, body: str, cookie: str) {
+    push_str(mut c.outbox, "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\n")
+    if cookie.len() > 0 {
+        push_str(mut c.outbox, "Set-Cookie: ${cookie}\r\n")
+    }
+    push_str(mut c.outbox, "Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")
+    c.phase = 2
+}
+
+fn session_cookie(s: Server, token: str) -> str {
+    let secure = if s.public_url.starts_with("https://") { "; Secure" } else { "" }
+    "standby_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${secure}"
+}
+
+fn clear_cookie(name: str, path: str) -> str {
+    "${name}=; Path=${path}; HttpOnly; SameSite=Lax; Max-Age=0"
+}
+
 fn job_status_name(state: u64) -> str {
     if state == JOB_QUEUED {
         return "queued"
@@ -291,6 +401,9 @@ pub struct Server {
     gw: Store,
     persist: Persist, // event log + snapshots (persist.blood)
     admin_token: str, // "" = admin surface disabled
+    providers: Vec<OAuthProvider>, // configured OAuth providers (oauth.blood)
+    public_url: str, // base for OAuth redirect URIs
+    flows: Vec<OAuthFlow>, // in-flight OAuth flows (ephemeral, never persisted)
     hold_ns: u64, // bounded hold for non-streaming (§2.7 mode 2)
     keepalive_ns: u64, // SSE keepalive interval (§2.7 mode 1)
     controller_tick_ns: u64, // wall-clock period of one virtual hour
@@ -485,6 +598,146 @@ fn expire_hold(mut s: Server, mut c: Conn, now: u64) {
     c.phase = 2
 }
 
+// ---------- OAuth portal login routes (milestone 3) ----------
+
+// The provider segment of /auth/{provider}/... ("" if the path is not
+// an /auth/ route).
+fn auth_provider_name(req: str) -> str {
+    let prefix = "GET /auth/"
+    if !req.starts_with(prefix) {
+        return ""
+    }
+    let rest = req[prefix.len()..req.len()]
+    let slash = find_sub(rest, "/")
+    if slash == std.u64.MAX {
+        return ""
+    }
+    rest[0..slash].clone()
+}
+
+fn provider_index(s: Server, name: str) -> u64 {
+    for i in 0..s.providers.len() {
+        if s.providers[i].name == name {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+fn flow_index(s: Server, state: str, provider: str) -> u64 {
+    for i in 0..s.flows.len() {
+        if s.flows[i].state == state && s.flows[i].provider == provider {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+fn flow_remove(mut s: Server, idx: u64) {
+    let _ = try {
+        s.flows.swap_remove(idx)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+// Human auth only: session cookies live here, API keys never do.
+// A state mismatch or a failed/replayed token exchange is a hard
+// 403 (OAUTH-DESIGN.md), logged to stderr.
+fn handle_auth(mut s: Server, mut c: Conn, req: str, wall: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    if req.starts_with("GET /portal/me") {
+        let token = cookie_value(req, "standby_session")
+        let chk = oauth_check_session(mut s.gw, token, wall)
+        for i in 0..chk.events.len() {
+            log_event(mut s, chk.events[i])
+        }
+        if chk.user_id == std.u64.MAX {
+            respond_error(mut c, "401 Unauthorized", "no live session")
+            return
+        }
+        let json = oauth_user_json(s.gw, chk.user_id)
+        if json.len() == 0 {
+            respond_error(mut c, "401 Unauthorized", "no live session")
+            return
+        }
+        respond(mut c, "200 OK", json)
+        return
+    }
+    if req.starts_with("POST /auth/logout") {
+        let token = cookie_value(req, "standby_session")
+        let ended = oauth_logout(mut s.gw, token)
+        if ended.len() > 0 {
+            log_event(mut s, ended)
+        }
+        respond_json_cookie(mut c, "200 OK", "{\"ok\": true}", clear_cookie("standby_session", "/"))
+        return
+    }
+    let name = auth_provider_name(req)
+    let pi = provider_index(s, name)
+    if pi == std.u64.MAX || !oauth_provider_enabled(s.providers[pi]) {
+        respond_error(mut c, "404 Not Found", "oauth provider not configured")
+        return
+    }
+    let p = s.providers[pi]
+    let redirect_uri = "${s.public_url}/auth/${name}/callback"
+    if req.contains("/start") {
+        let flow = oauth_flow_new(name, wall)
+        let state = flow.state.clone()
+        let loc = oauth_authorize_url(p, redirect_uri, flow)
+        s.flows.push(flow)
+        let cookies = Vec.new<str>()
+        cookies.push("standby_oauth_state=${state}; Path=/auth; HttpOnly; SameSite=Lax; Max-Age=600")
+        respond_redirect(mut c, loc, cookies)
+        return
+    }
+    if req.contains("/callback") {
+        let code = query_param(req, "code")
+        let state = query_param(req, "state")
+        let state_cookie = cookie_value(req, "standby_oauth_state")
+        if state.len() == 0 || state != state_cookie {
+            std.sys.Stdio.eprintln("oauth: state mismatch on ${name} callback; login refused")
+            respond_error(mut c, "403 Forbidden", "oauth state mismatch")
+            return
+        }
+        let fi = flow_index(s, state, name)
+        if fi == std.u64.MAX {
+            std.sys.Stdio.eprintln("oauth: unknown or reused state on ${name} callback; login refused")
+            respond_error(mut c, "403 Forbidden", "oauth state unknown")
+            return
+        }
+        let flow = s.flows[fi].clone()
+        flow_remove(mut s, fi) // states are one-time, whatever happens next
+        if oauth_flow_expired(flow, wall) {
+            std.sys.Stdio.eprintln("oauth: expired flow on ${name} callback; login refused")
+            respond_error(mut c, "403 Forbidden", "oauth flow expired")
+            return
+        }
+        let tok = oauth_exchange_code(p, code, flow.verifier, redirect_uri)
+        if !tok.ok {
+            std.sys.Stdio.eprintln("oauth: token exchange failed on ${name} callback (${tok.error}); login refused")
+            respond_error(mut c, "403 Forbidden", "token exchange failed")
+            return
+        }
+        let idr = oauth_fetch_identity(p, tok.body)
+        if !idr.ok {
+            std.sys.Stdio.eprintln("oauth: userinfo failed on ${name} callback (${idr.error}); login refused")
+            respond_error(mut c, "403 Forbidden", "userinfo failed")
+            return
+        }
+        let res = oauth_login(mut s.gw, name, idr.ident, wall)
+        for i in 0..res.events.len() {
+            log_event(mut s, res.events[i])
+        }
+        let cookies = Vec.new<str>()
+        cookies.push(session_cookie(s, res.session_token))
+        cookies.push(clear_cookie("standby_oauth_state", "/auth"))
+        respond_redirect(mut c, "${s.public_url}/portal/me", cookies)
+        return
+    }
+    respond_error(mut c, "404 Not Found", "unknown auth route")
+}
+
 // ---------- request routing ----------
 
 fn path_id(req: str, prefix: str) -> u64 {
@@ -502,7 +755,7 @@ fn path_id(req: str, prefix: str) -> u64 {
     std.num.parse_u64(rest[0..digits]) ?? 0
 }
 
-fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock } {
     let req = c.inbox.to_str() ?? ""
 
     if req.starts_with("GET /health") {
@@ -520,6 +773,13 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Fs, std.sys.Stdio
     }
 
     let body = request_body(req).clone()
+
+    // --- OAuth portal login (milestone 3): human auth, session cookies ---
+    if req.starts_with("GET /auth/") || req.starts_with("POST /auth/") || req.starts_with("GET /portal/") {
+        let wall = std.time.wall_ns().to_u64()
+        handle_auth(mut s, mut c, req, wall)
+        return
+    }
 
     // --- admin surface: queue provisioning (STANDBY_ADMIN_TOKEN) ---
     if req.starts_with("POST /admin/") {
@@ -553,13 +813,25 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Fs, std.sys.Stdio
                 respond_error(mut c, "409 Conflict", "queue already exists")
                 return
             }
+            // Optional portal owner: an existing OAuth user becomes the
+            // queue's first owner (queue_members, OAUTH-DESIGN.md).
+            let owner = json_u64(body, "owner_user_id")
+            if owner > 0 && oauth_user_index(s.gw, owner) == std.u64.MAX {
+                respond_error(mut c, "400 Bad Request", "owner_user_id is not a known user")
+                return
+            }
             let key = gen_api_key()
             let kh = hash_api_key(key)
             let qi = store_add_queue(mut s.gw, qid, kh)
             let q = s.gw.queues[qi]
             log_event(mut s, ev_queue_body(qid, kh, q.budget, q.maint_rate))
+            if owner > 0 {
+                let mb = oauth_add_member(mut s.gw, qid, owner, "owner")
+                log_event(mut s, mb)
+            }
             // The plaintext key is returned exactly once, here.
-            respond(mut c, "201 Created", "{\"queue\": \"${json_escape(qid)}\", \"api_key\": \"${key}\"}")
+            let extra = if owner > 0 { ", \"owner_user_id\": ${owner}" } else { "" }
+            respond(mut c, "201 Created", "{\"queue\": \"${json_escape(qid)}\", \"api_key\": \"${key}\"${extra}}")
             return
         }
         respond_error(mut c, "404 Not Found", "unknown admin route")
@@ -727,7 +999,7 @@ fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd) need
     }
 }
 
-fn on_client(mut s: Server, mut poll: std.sys.Poller, raw: i32, writable: bool, dead: bool, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+fn on_client(mut s: Server, mut poll: std.sys.Poller, raw: i32, writable: bool, dead: bool, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Dns, std.sys.Clock } {
     let .Some(cl) = take_client(mut s, raw) else { return }
     let Client { raw: client_raw, fd, conn: c } = move cl
     if dead {
@@ -823,12 +1095,15 @@ fn tick(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll,
 
 // ---------- main loop ----------
 
-pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, move gw: Store, move persist: Persist, admin_token: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, move gw: Store, move persist: Persist, admin_token: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64, move providers: Vec<OAuthProvider>, public_url: str) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Dns } {
     let s = Server {
         clients: Vec.new_linear<Client>(),
         gw: gw,
         persist: persist,
         admin_token: admin_token.clone(),
+        providers: providers,
+        public_url: public_url.clone(),
+        flows: Vec.new<OAuthFlow>(),
         hold_ns: hold_ns,
         keepalive_ns: keepalive_ns,
         controller_tick_ns: controller_tick_ns,
@@ -884,7 +1159,7 @@ pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, move gw: Store, move p
     }
 }
 
-pub fn serve(port: u16, move gw: Store, move persist: Persist, admin_token: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+pub fn serve(port: u16, move gw: Store, move persist: Persist, admin_token: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64, move providers: Vec<OAuthProvider>, public_url: str) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Dns } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1024, v6_only: .None })?
     let blocked: Option<std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(listener, true)?
@@ -908,7 +1183,7 @@ pub fn serve(port: u16, move gw: Store, move persist: Persist, admin_token: str,
         },
         .Some(queue) => {
             let q = queue
-            let stopped = run(listener, mut q, move gw, move persist, admin_token, hold_ns, keepalive_ns, controller_tick_ns)
+            let stopped = run(listener, mut q, move gw, move persist, admin_token, hold_ns, keepalive_ns, controller_tick_ns, move providers, public_url)
             std.sys.Poll.close(mut q) ?? ()
             close_fd(move listener)
             fail stopped
@@ -924,7 +1199,7 @@ fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
     std.num.parse_u64(v) ?? fallback
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Dns } {
     let port = env_u64("STANDBY_PORT", 8795).to_u16()
     let hold_secs = env_u64("STANDBY_HOLD_SECS", 240)
     let keepalive_secs = env_u64("STANDBY_KEEPALIVE_SECS", 12)
@@ -935,6 +1210,41 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
     let data_dir = if raw_dir.len() > 0 { raw_dir } else { "./data".clone() }
     let admin_token = std.sys.Env.var("STANDBY_ADMIN_TOKEN") ?? ""
     let snap_every = env_u64("STANDBY_SNAPSHOT_EVERY", 128)
+    // OAuth providers (milestone 3): configured purely from env; a
+    // provider with no client id stays disabled (its routes 404).
+    // Endpoint overrides exist so tests can point a provider at the
+    // local mock (tools/mock_oauth.py); unset = the real endpoints.
+    let providers = Vec.new<OAuthProvider>()
+    let gh = oauth_github(std.sys.Env.var("STANDBY_OAUTH_GITHUB_CLIENT_ID") ?? "", std.sys.Env.var("STANDBY_OAUTH_GITHUB_CLIENT_SECRET") ?? "")
+    let gh_a = std.sys.Env.var("STANDBY_OAUTH_GITHUB_AUTHORIZE_URL") ?? ""
+    if gh_a.len() > 0 {
+        gh.authorize_url = gh_a
+    }
+    let gh_t = std.sys.Env.var("STANDBY_OAUTH_GITHUB_TOKEN_URL") ?? ""
+    if gh_t.len() > 0 {
+        gh.token_url = gh_t
+    }
+    let gh_u = std.sys.Env.var("STANDBY_OAUTH_GITHUB_USERINFO_URL") ?? ""
+    if gh_u.len() > 0 {
+        gh.userinfo_url = gh_u
+    }
+    providers.push(gh)
+    let gg = oauth_google(std.sys.Env.var("STANDBY_OAUTH_GOOGLE_CLIENT_ID") ?? "", std.sys.Env.var("STANDBY_OAUTH_GOOGLE_CLIENT_SECRET") ?? "")
+    let gg_a = std.sys.Env.var("STANDBY_OAUTH_GOOGLE_AUTHORIZE_URL") ?? ""
+    if gg_a.len() > 0 {
+        gg.authorize_url = gg_a
+    }
+    let gg_t = std.sys.Env.var("STANDBY_OAUTH_GOOGLE_TOKEN_URL") ?? ""
+    if gg_t.len() > 0 {
+        gg.token_url = gg_t
+    }
+    let gg_u = std.sys.Env.var("STANDBY_OAUTH_GOOGLE_USERINFO_URL") ?? ""
+    if gg_u.len() > 0 {
+        gg.userinfo_url = gg_u
+    }
+    providers.push(gg)
+    let public_url0 = std.sys.Env.var("STANDBY_PUBLIC_URL") ?? ""
+    let public_url = if public_url0.len() > 0 { public_url0 } else { "http://127.0.0.1:${port}" }
     // Durable boot: snapshot + event replay + crash recovery. There is
     // no seed queue anymore — queues are provisioned via /admin/queues.
     let loaded = persist_load(data_dir, ratio)
@@ -950,7 +1260,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
         std.sys.Stdio.eprintln("admin surface disabled (STANDBY_ADMIN_TOKEN is not set)")
     }
     try {
-        serve(port, move gw, move persist, admin_token, hold_secs * 1000000000, keepalive_secs * 1000000000, tick_secs * 1000000000)?
+        serve(port, move gw, move persist, admin_token, hold_secs * 1000000000, keepalive_secs * 1000000000, tick_secs * 1000000000, move providers, public_url)?
         0
     } catch {
         _ => 1,
