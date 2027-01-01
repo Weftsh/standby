@@ -25,6 +25,15 @@ pub const FLOOR_DEFICIT_CAP_HOURS: f64 = 10.0 // deficit capped at 10h of floor 
 // --- admission (TRD §2.1) ---
 pub const CONCURRENCY_CAP: u64 = 4 // per-queue in-flight jobs
 
+// --- provider job leases (TRD §2.2) ---
+// A pulled job is leased to its provider for this long; chunk posts
+// and provider heartbeats extend the lease, and on expiry the job
+// returns to QUEUED with partial metering discarded. Runtime-only
+// state (monotonic clock): a restart requeues RUNNING jobs anyway
+// (store_recover), so leases are never persisted.
+pub const DEFAULT_LEASE_SECS: u64 = 30
+pub const DEFAULT_LEASE_NS: u64 = 30000000000 // DEFAULT_LEASE_SECS in ns
+
 // --- model table (TRD §2.6): blended list price, $ per 1M tokens ---
 // Seeded with the spike models (queuecore). Versioned config in production.
 pub fn model_price(name: str) -> f64 {
