@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Standby smoke test (milestones 1+2+2.5+3 + PRD fix pass 1 + portal wiring,
-# unified, 42 phases): provision -> queue -> pull ->
+# unified, 43 phases): provision -> queue -> pull ->
 # stream -> ledger, then kill -9 and prove restart recovery — all
 # against a real Postgres database (standby_smoke, dropped and
 # recreated fresh below; the gateway has no other store).
@@ -820,7 +820,7 @@ SKEY=$(echo "$OUT" | json_field "['api_key']")
 OUT=$(curl -s "$BASE/v1/queue/status" -H "Authorization: Bearer $SKEY"); say "$OUT"
 assert_contains "$OUT" '"budget_cents": 35265' "admin standard queue budget is the standard B"
 
-# The portal phases (36-42) run against the plain server variant (no
+# The portal phases (36-43) run against the plain server variant (no
 # provider secret configured): the gate itself was proven in phases
 # 33-35, and the portal flow drives the stub provider and a raw
 # telemetry heartbeat, which are unauthenticated by design when no
@@ -956,5 +956,75 @@ BODY=$(curl -s "$BASE/portal/portal.js")
 assert_contains "$BODY" "/portal/api/queues" "portal.js reads the queues API"
 assert_contains "$BODY" "/portal/api/status" "portal.js reads the status API"
 rm -f "$JAR6" "$JAR7" "$JAR8"
+
+say "== 43. global floor: a founding queue's portal floor matches the standard figure =="
+# The phase-16 deposit queue ($WQ) is FOUNDING tier (budget_cents
+# 28204, asserted in phase 16). Give the portal user ownership of it
+# (SQL fixture, the phase-40 pattern: memberships load at boot, so
+# restart afterwards), and create a fresh STANDARD queue for the same
+# owner. Then drive BOTH queues' scores into the floor-only band with
+# real served value and compare the portal floor figures. A queue's
+# portal floor is quoted on its most recent job's model
+# (store_queue_model), so after the kimi-pro burn both queues quote
+# the kimi-pro conversion of the floor rate: since the Jan 1, 2027
+# global-floor amendment they must be IDENTICAL (15 = standard B /
+# 720h at kimi-pro's $9/M list) — under the old per-queue derivation
+# the founding queue showed 12 (its own smaller B at the same price).
+# The hero-model figure (91) is pinned by the status ticket below.
+psql_smoke -q -c "INSERT INTO queue_members (queue_id, user_id, role) VALUES ('$WQ', $UID1, 'owner')" || fail "could not insert the deposit-queue membership fixture"
+kill_server
+start_server ""
+JAR9=$(mktemp)
+set_persona '{"provider": "github", "subject": "424242", "email": "dev@example.com", "email_verified": true, "name": "Dev One"}'
+ME=$(oauth_login_flow "$JAR9" github); say "$ME"
+assert_contains "$ME" "\"id\": $UID1" "phase 43 login is the same portal user"
+OUT=$(curl -s -X POST "$BASE/admin/queues" -H "$ADMIN" -H "Content-Type: application/json" -d "{\"id\": \"floor-std\", \"owner_user_id\": $UID1}"); say "$OUT"
+assert_contains "$OUT" '"tier": "standard"' "floor-std is standard tier"
+SKEYF=$(printf '%s' "$OUT" | json_field "['api_key']")
+[ -n "$SKEYF" ] && [ "$SKEYF" != "None" ] || fail "floor-std provisioning returned no api_key"
+# Nine ~500k-token kimi-pro jobs per queue: prompt tokens are
+# gateway-counted at submission (Fix D), so each completed job is
+# ~$4.50 of list value and burns ~11.25 score points — nine of them
+# take a fresh score of 100 into the floor-only band (< 10), while
+# served (~$40) stays far below either tier's budget, so the status
+# is "at floor", not "maintenance". Serving uses raw pull/chunk/
+# complete calls; a pull may return the OTHER burn queue's job, so
+# completions are counted per queue.
+serve_one_burn() { # -> queue id of the job just completed, "" when nothing dispatchable
+  local code jid q
+  code=$(curl -s -o "$DATA/pull.json" -w "%{http_code}" -X POST "$BASE/internal/pull" -H "Content-Type: application/json" -d '{"provider_id": "floor-burner", "models": ["kimi-pro"]}')
+  [ "$code" = "200" ] || { printf ''; return; }
+  jid=$(json_field "['job_id']" < "$DATA/pull.json")
+  q=$(json_field "['queue']" < "$DATA/pull.json")
+  curl -s -X POST "$BASE/internal/jobs/$jid/chunk" -H "Content-Type: application/json" -d '{"text": "done"}' >/dev/null
+  curl -s -X POST "$BASE/internal/jobs/$jid/complete" -H "Content-Type: application/json" -d '{"reported_tokens": 1}' >/dev/null
+  printf '%s' "$q"
+}
+burn_to_floor() { # api-key queue-id
+  local key="$1" qid="$2" done_n=0 guard=0 got
+  python3 -c 'import json,sys; json.dump({"model": "kimi-pro", "prompt": "w " * 500000, "max_tokens": 64}, sys.stdout)' > "$DATA/burn.json"
+  while [ "$done_n" -lt 9 ] && [ "$guard" -lt 90 ]; do
+    guard=$((guard+1))
+    curl -s -X POST "$BASE/v1/jobs" -H "Authorization: Bearer $key" -H "Content-Type: application/json" --data-binary @"$DATA/burn.json" >/dev/null || fail "burn submit ($qid)"
+    got=$(serve_one_burn)
+    [ "$got" = "$qid" ] && done_n=$((done_n+1))
+  done
+  [ "$done_n" -ge 9 ] || fail "could not drive $qid into the floor band (served $done_n burn jobs)"
+  say "burned $qid into the floor band with $done_n kimi-pro jobs"
+}
+burn_to_floor "$OKEY" "$WQ"
+burn_to_floor "$SKEYF" "floor-std"
+QUEUES=$(curl -s -b "$JAR9" "$BASE/portal/api/queues"); say "$QUEUES"
+floor_of() { # queue-id -> "<tok_per_sec> <mode>" from the portal listing
+  printf '%s' "$QUEUES" | python3 -c "import sys,json; d=json.load(sys.stdin); q=[x for x in d['queues'] if x['id']=='$1'][0]; print(q['speed_now']['tok_per_sec'], q['speed_now']['mode'])"
+}
+FF=$(floor_of "$WQ")
+SF=$(floor_of "floor-std")
+[ "$FF" = "15 floor" ] || fail "founding (deposit) queue floor is [$FF], expected [15 floor] under the global rate"
+[ "$SF" = "15 floor" ] || fail "standard queue floor is [$SF], expected [15 floor]"
+[ "$FF" = "$SF" ] || fail "founding floor [$FF] != standard floor [$SF]"
+STATUS=$(curl -s -b "$JAR9" "$BASE/portal/api/status"); say "$STATUS"
+assert_contains "$STATUS" '"floor_tok_per_sec": 91' "status ticket floor matches the per-queue floors"
+rm -f "$JAR9"
 
 say "== smoke done: ALL ASSERTIONS PASSED =="

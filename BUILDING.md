@@ -218,8 +218,9 @@ gateway/check.sh
    and running, then `standby_test` is dropped, recreated, and given
    `db/schema.sql` (the smoke test does the same for `standby_smoke`)
 2. `blood check` — type + ownership + linear-resource checking
-3. `blood test` — the full unit suite (51 tests): solvency bound (a flooding queue can
-   never cost more than 0.95 x net revenue — at BOTH price tiers),
+3. `blood test` — the full unit suite (54 tests): solvency bound (a flooding queue can
+   never cost more than 0.95 x net revenue — at BOTH price tiers,
+   including a founding queue flooded under the global floor rate),
    maintenance whole-job gate,
    floor fairness (max-min), liar-provider metering, input-token
    pricing (TRD §4.4 weighted value incl. the capped cached class),
@@ -232,16 +233,17 @@ gateway/check.sh
    reproducing live state — counts + hashes only), the Postgres integration tests (gateway:
    append + snapshot + reload; OAuth: login state syncs to the
    section-2 tables and reloads), the Stripe suite (RFC 4231 HMAC
-   vectors, header parsing, tamper/stale rejection, deposit
+   vectors, header parsing, tamper/stale rejection, the
+   constant-time compare pinned against XOR-cancellation pairs, deposit
    provisioning at the founding tier + replay dedupe + snapshot
    round-trip, refund revocation), the OAuth
    suite (RFC 7636 PKCE vector, URL encoding, provider payload
    parsing, login/linking/expiry/logout, session-vs-key separation),
    and the portal derivation suite (status bands, month-sum
-   rollover, median wait from real stamps, per-tier floor
-   conversion, burst telemetry rule)
+   rollover, median wait from real stamps, global floor
+   conversion — one rate for both tiers, burst telemetry rule)
 4. `blood build` — produces `gateway/standby_gateway`
-5. `tools/smoke.sh` — boots the real server (on Postgres) and asserts 42 phases, in order:
+5. `tools/smoke.sh` — boots the real server (on Postgres) and asserts 43 phases, in order:
    phases 1-14, the core: auth negatives (no key / bad key /
    admin-token misuse -> 401), provisioning through the admin
    endpoint, the milestone-1 round trip (bounded-hold 429 +
@@ -297,7 +299,13 @@ gateway/check.sh
    isolation; a viewer membership inserted in SQL surviving a
    restart, the viewer's revoke refused (403), the owner's revoke
    killing the key; session revocation scoped to the owner; and the
-   served pages carrying no sample data.
+   served pages carrying no sample data. Phase 43, the global floor:
+   the deposit-provisioned FOUNDING queue and a fresh standard queue
+   are both driven into the floor band with real served value
+   (kimi-pro burns, so both queues quote the kimi-pro conversion),
+   and their portal floor figures must be identical (15) — the
+   founding queue no longer shows the 12 of the old per-queue
+   derivation — while the status ticket keeps the hero-model 91.
 
 Prerequisite: the Blood toolchain (`~/.blood/bin/blood`, v0.0.29) and
 python3 for the stub provider. Postgres is handled by step 1. No other
@@ -482,14 +490,18 @@ page renders a dash — it never invents a number):
   `mode: "burst"` for serving queues: the fleet's current delivered
   rate (below), `null` when no live provider reports telemetry.
 - **Floor derivation (the honest math).** The controller's floor is
-  a VALUE rate, not a token rate: a queue may always spend its
-  monthly budget B ÷ 720 per hour (TRD §2.5 amendment), where B is
-  the queue's OWN tier budget (fix pass 1: B ≈ $352.65 standard,
-  ≈ $282.04 founding, at ratio 0.55). Converted at a model's list
-  price with NO cache assumption — floor_tok/s = (B / 720) × 1e6 /
-  price / 3600 — that is ≈91 tok/s for the hero model on a standard
-  queue and ≈73 tok/s on a founding queue; the `/status` ticket
-  quotes the standard-tier figure. Because metering is weighted
+  a VALUE rate, not a token rate: the STANDARD tier's monthly
+  budget B ÷ 720 per hour (TRD §2.5 amendments), charged against
+  each queue's OWN tier budget (fix pass 1: B ≈ $352.65 standard,
+  ≈ $282.04 founding, at ratio 0.55). The rate is GLOBAL — the
+  same for every queue, whatever its tier (Jan 1, 2027 amendment):
+  a founding queue at the floor draws its smaller budget down
+  faster and reaches the maintenance tranche sooner, but the
+  guaranteed speed never differs by tier. Converted at a model's
+  list price with NO cache assumption — floor_tok/s = (B_std / 720)
+  × 1e6 / price / 3600 — that is ≈91 tok/s for the hero model on
+  standard AND founding queues alike, and the `/status` ticket
+  quotes the same figure. Because metering is weighted
   (Fix D: cached input tokens consume budget at 0.1× weight), the
   RAW tok/s actually delivered at the floor rises with the cache
   hit rate — the displayed figure is therefore the guaranteed
