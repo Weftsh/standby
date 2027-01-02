@@ -604,6 +604,86 @@ either side noticing.
   record the findings and their resolutions, including the ZDR
   recovery change and the provider-secret gate.
 
+## Canary probes & provider trust (TRD §5, §4.4)
+
+The gateway verifies providers by measurement, not by their own
+reports. This is the system that makes the landing page's promise
+true: "Daily canary checks verify every provider — failures get
+deranked."
+
+**Enabling.** Set `STANDBY_CANARY_INTERVAL_SECS` (e.g. `86400` for
+the daily cadence the page promises; the smoke test uses `1`).
+Default `0` disables the prober entirely — no probes, no gating,
+behavior identical to the pre-canary gateway.
+
+**Probe rounds.** Per (provider, model), at most one round per
+interval, dispatched through the normal pull protocol with priority
+over customer jobs. A round is three probes, advanced one per pull
+as the previous completes: (1) a cache send of a fixed ~870-token
+synthetic prefix, (2) the same prefix again, (3) a capability
+needle — a prompt requiring one exact token (`NDL-<hash of
+provider|model|round>`, so each round's needle differs and a canned
+answer fails). The gateway stamps dispatch and first-chunk times
+itself; a probe's verdict is judged from those measurements plus
+the provider's advisory `cached_tokens` claim:
+
+- second send's TTFT ≤ ½ the first's = a measured cache hit → pass;
+- claimed hit (≥ ½ the prompt) with no measured hit → **hard fail**
+  (the §13.9 lie: the ledger cannot catch it — its claims price
+  identically to an honest node's — but the repeat-send probe can);
+- no hit and no such claim → fail (the cache is simply off);
+- no timing evidence at all → a claim cannot be refuted and passes.
+
+**Trust score.** Per (provider, model), persisted as `trust`
+events + snapshot lines (durable fields only; round state is
+runtime-only). Starts at `TRUST_START` 0.5 — probationary. Pass
++0.1, fail −0.2, hard fail −0.2 **and** capped at 0.2. At or over
+`TRUST_SERVE_MIN` 0.6 a pair may serve customer jobs; below it, the
+scheduler skips it for customer work but canary rounds keep flowing
+— that is the only path back, and clean rounds (+0.2 per round)
+restore eligibility. Constants live in `gateway/config.blood`.
+Probe completions also maintain a per-pair perf profile: EWMA
+(α 0.3) of measured TTFT and delivered tok/s.
+
+**Where canary cost lands.** Probe jobs live on a reserved system
+queue (`__canary__`, created lazily, key hash empty so no client
+credential can ever resolve to it). Their completions write **no
+ledger entry** and move no queue's served/burn/score: verification
+is the gateway's own operating cost (real GPU time on the provider,
+at house-fleet scale today), never a charge against a customer's
+budget. Probe jobs are runtime-only — never event-logged, never
+snapshotted; a restart loses an in-flight round and resumes
+probing from the persisted score.
+
+**Cross-check (§4.4, v1 form).** Every real job's raw advisory
+`cached_tokens` claim is banked per (provider, model). When a cache
+verdict fails and the banked window holds ≥ 3 jobs claiming ≥ 50%
+cached in aggregate, the pair takes an extra −0.1
+(`TRUST_XCHECK_PENALTY`) and its record is flagged
+`cross_check_failed`; the window resets at every cache verdict.
+
+**Surfaces.** `GET /internal/metrics` gains a `trust` array
+(provider, model, score, eligible, probe counters, TTFT/tok-s
+EWMAs, last verdicts, cross-check flag). `GET /portal/api/status`
+gains an additive `trust: {tracked, eligible}` summary (counts
+only — no dollars, per the portal's customer-language rule).
+
+**Checks.** Unit tests pin the score arithmetic, the full
+cache-verdict matrix, the honest/liar/needle flows at store level,
+cross-check firing and non-firing, disabled-mode equivalence, and
+both persistence round-trips. Smoke phases 43–47 run the real
+gateway against `tools/canary_provider.py` (honest / cache-liar /
+needle-fail / behavior-flipping variants): an honest provider earns
+eligibility with zero ledger movement from probes; the liar is
+hard-failed by measurement, drained from customer traffic, and
+still probed; sustained over-claiming takes the cross-check
+penalty; recovery restores eligibility; scores survive kill -9.
+
+**v2 remainder.** Logprob/distribution fingerprinting of model
+identity (TRD §4.4's stronger form), TTFT-distribution profiling
+beyond the EWMA, tool-calling / chat-template conformance probes
+(§11 risk 4), and retention probes.
+
 ## Product decisions (2027-01-01)
 
 - **OAuth is ON HOLD.** Portal OAuth login was built and integrated
