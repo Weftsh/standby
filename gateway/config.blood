@@ -53,8 +53,8 @@ pub const BURN_PER_DOLLAR: f64 = 2.5 // priority points burned per $1 of list va
 pub const REGEN_PER_HOUR: f64 = 4.545454545454546 // 100 points per 22h
 pub const SCORE_MAX: f64 = 100.0
 
-// --- floor (TRD §2.3 rule 2, §2.5 amendment, §13.6) ---
-pub const FLOOR_DIVISOR: f64 = 720.0 // floor value rate = B / 720 per hour
+// --- floor (TRD §2.3 rule 2, §2.5 amendments, §13.6) ---
+pub const FLOOR_DIVISOR: f64 = 720.0 // GLOBAL floor value rate = standard B / 720 per hour (every queue, any tier)
 pub const FLOOR_WINDOW: u64 = 60 // trailing window (hours) for floor-deficit measurement
 pub const FLOOR_DEFICIT_CAP_HOURS: f64 = 10.0 // deficit capped at 10h of floor rate
 

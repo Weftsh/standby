@@ -32,9 +32,9 @@ pub struct Queue {
     jobs_done: u64,
 }
 
-pub fn queue_floor_rate(q: Queue) -> f64 {
-    q.budget / FLOOR_DIVISOR // $ of list value per hour (TRD §2.5 amendment)
-}
+// The floor entitlement rate is GLOBAL (one rate for every queue,
+// set by the standard tier) — see store_floor_rate below, with the
+// solvency controller.
 
 // ---------- jobs ----------
 
@@ -190,6 +190,21 @@ pub fn store_maint_rate_tier(tier: u64) -> f64 {
 // Standard-tier shorthands (the pre-tier call sites and tests).
 pub fn store_budget(ratio: f64) -> f64 {
     store_budget_tier(TIER_STANDARD, ratio)
+}
+
+// The GLOBAL floor value rate, $ of list value per hour: the STANDARD
+// tier's budget spread over the month (standard B / 720h), identical
+// for every queue regardless of tier (TRD §2.5 amendment, Jan 1 2027 —
+// global floor). The floor is an entitlement RATE drawn against the
+// queue's OWN budget: a founding queue at the floor draws its smaller
+// budget down faster and reaches the maintenance tranche sooner, but
+// the guaranteed speed is the same for everyone — the single number
+// the landing page promises. Solvency is untouched: the rate only
+// ORDERS service (floor-tier membership + deficit); every dispatch is
+// still gated by store_tranche on the queue's own budget + maintenance
+// bucket, so the per-queue worst case stays 0.95 x its tier's net.
+pub fn store_floor_rate(s: Store) -> f64 {
+    store_budget(s.ratio) / FLOOR_DIVISOR
 }
 
 pub fn store_maint_rate() -> f64 {
@@ -427,6 +442,7 @@ pub fn store_pull(mut s: Store, provider_id: str, models: Vec<str>, now_ns: u64)
     let best: u64 = std.u64.MAX
     let best_floor: f64 = 0.0
     let best_second: f64 = 0.0
+    let floor_rate = store_floor_rate(s) // global: one rate for every queue
     for ji in 0..s.jobs.len() {
         if s.jobs[ji].state != JOB_QUEUED {
             continue
@@ -441,11 +457,13 @@ pub fn store_pull(mut s: Store, provider_id: str, models: Vec<str>, now_ns: u64)
         if store_tranche(s, qi, s.jobs[ji]) == 2 {
             continue
         }
-        // floor deficit over the trailing window, capped (TRD §13.6)
+        // floor deficit over the trailing window, capped (TRD §13.6);
+        // the entitlement accrues at the GLOBAL floor rate, the same
+        // for founding and standard queues alike
         let q = s.queues[qi]
         let hours = if q.window_len < 1 { 1.0 } else { q.window_len.to_f64() }
-        let deficit0 = queue_floor_rate(q) * hours - q.window_sum
-        let cap = queue_floor_rate(q) * FLOOR_DEFICIT_CAP_HOURS
+        let deficit0 = floor_rate * hours - q.window_sum
+        let cap = floor_rate * FLOOR_DEFICIT_CAP_HOURS
         let deficit = if deficit0 > cap { cap } else { deficit0 }
         let aging = 1.0 + (s.tick - s.jobs[ji].submit_tick).to_f64() / 50.0
         let floor_tier: f64 = 0.0
@@ -957,18 +975,21 @@ pub fn portal_queue_status(q: Queue) -> str {
     "serving"
 }
 
-// The guaranteed floor rate for a model on this queue, in tok/s:
-// the floor is a VALUE rate (budget / 720 per hour, TRD §2.5
-// amendment) converted at the model's list price. This is the real
-// number the controller guarantees — at the default ratio it is
-// ~91 tok/s for deepseek-flash, not the ~180 of the early marketing
-// drafts (which assumed a cheaper supply ratio).
-pub fn portal_floor_toks(q: Queue, model: str) -> f64 {
-    portal_floor_toks_budget(q.budget, model)
+// The guaranteed floor rate for a model, in tok/s: the floor is a
+// GLOBAL VALUE rate (standard budget / 720 per hour, TRD §2.5
+// amendments) converted at the model's list price — the same for
+// every queue, founding and standard alike. This is the real number
+// the controller guarantees — at the default ratio it is ~91 tok/s
+// for deepseek-flash, not the ~180 of the early marketing drafts
+// (which assumed a cheaper supply ratio).
+pub fn portal_floor_toks(s: Store, model: str) -> f64 {
+    portal_floor_toks_budget(store_budget(s.ratio), model)
 }
 
-// The same conversion from a bare budget (the status ticket has no
-// single queue to point at; it uses the standard budget B).
+// The conversion from a bare budget: floor tok/s for the queue whose
+// budget this is. The live portal paths all go through
+// portal_floor_toks (the global, standard-derived rate); this helper
+// remains for the conversion math itself and its tests.
 pub fn portal_floor_toks_budget(budget: f64, model: str) -> f64 {
     let price = model_price(model)
     if price <= 0.0 {
@@ -1413,16 +1434,105 @@ test "portal: median wait uses real submit/done stamps and excludes unstamped jo
 
 test "portal: floor tok/s converts the value floor at the model's list price" {
     let s = Store.new(DEFAULT_RATIO)
-    let qi = store_add_queue(mut s, "q", "h-q")
+    let _ = store_add_queue(mut s, "q", "h-q")
     // deepseek-flash at $1.50/1M: (B/720 $/hr) / $1.5e-6 per token / 3600
     let expect = (store_budget(DEFAULT_RATIO) / 720.0) * 1000000.0 / 1.50 / 3600.0
-    assert portal_floor_toks(s.queues[qi], "deepseek-flash") == expect
+    assert portal_floor_toks(s, "deepseek-flash") == expect
     assert portal_floor_toks_budget(store_budget(DEFAULT_RATIO), "deepseek-flash") == expect
     // a 6x pricier model gets a 6x lower token floor — the floor is a
     // value rate, mix-proof by construction (TRD §2.5 amendment)
-    let kimi = portal_floor_toks(s.queues[qi], "kimi-pro")
+    let kimi = portal_floor_toks(s, "kimi-pro")
     assert kimi > 0.0 && kimi < expect / 5.9 && kimi > expect / 6.1
-    assert portal_floor_toks(s.queues[qi], "no-such-model") == 0.0
+    assert portal_floor_toks(s, "no-such-model") == 0.0
+}
+
+test "global floor: founding and standard queues share one floor rate" {
+    // TRD §2.5 amendment (Jan 1, 2027): the floor RATE is global —
+    // standard B / 720h for every queue — because the product promises
+    // ONE guaranteed floor number and every current depositor is
+    // founding. Under the old per-queue derivation a founding queue's
+    // floor was its own B / 720 (~73 tok/s on the hero model vs ~91
+    // standard); that figure is now reachable only through the bare
+    // conversion helper, never through the live portal path.
+    let s = Store.new(DEFAULT_RATIO)
+    let fi = store_add_queue_tier(mut s, "founding-q", "h-f", TIER_FOUNDING)
+    let si = store_add_queue(mut s, "standard-q", "h-s")
+    assert s.queues[fi].budget < s.queues[si].budget // budgets stay per-tier
+    // the rate itself: standard budget over the month, from the store
+    assert store_floor_rate(s) == store_budget(DEFAULT_RATIO) / FLOOR_DIVISOR
+    // the old per-queue founding figure (~73) vs the global one (~91)
+    let hero = portal_floor_toks(s, "deepseek-flash")
+    let old_founding = portal_floor_toks_budget(s.queues[fi].budget, "deepseek-flash")
+    assert old_founding > 72.0 && old_founding < 74.0
+    assert hero > 90.0 && hero < 92.0
+    assert hero == portal_floor_toks_budget(store_budget(DEFAULT_RATIO), "deepseek-flash")
+    // per-model conversion at the global rate, for every configured
+    // model: glm-5.3 lists at 2x the hero price, kimi-pro at 6x
+    let glm = portal_floor_toks(s, "glm-5.3")
+    assert glm < hero / 1.9 && glm > hero / 2.1
+    let kimi = portal_floor_toks(s, "kimi-pro")
+    assert kimi < hero / 5.9 && kimi > hero / 6.1
+    // scheduler behaviour: after the standard queue banks an hour of
+    // service, the untouched founding queue is the least-served in the
+    // floor tier and its job goes next — entitlement accrued at the
+    // global rate, not at its smaller budget's rate
+    for _n in 0..5 {
+        let _ = store_submit(mut s, "standard-q", "deepseek-flash", "bulk", 1000, "")
+    }
+    let fjob = store_submit(mut s, "founding-q", "deepseek-flash", "one job", 1000, "")
+    let first = run_one(mut s, 1000)
+    assert first != 0 && first != fjob
+    store_tick(mut s)
+    let second = store_pull(mut s, "test-provider", all_models(), 0)
+    assert second == fjob
+}
+
+test "solvency: a flooding FOUNDING queue under the global floor rate stays under 95% of founding net" {
+    // The global floor rate accrues a founding queue's entitlement
+    // ~25% faster than its own budget would (standard B / founding B).
+    // That must NOT loosen the solvency bound: the rate only orders
+    // service — store_tranche still gates every dispatch on the
+    // queue's own budget, then on its own maintenance bucket, whose
+    // refill is sized on founding net. This is the founding flood of
+    // the Fix B test with the score pinned in the floor-only band, so
+    // the queue lives at floor priority for the whole run; if the
+    // global rate ever became a spend path around the tranches,
+    // realized cost would blow past 0.95 x $193.90 here.
+    let s = Store.new(DEFAULT_RATIO)
+    let qi = store_add_queue_tier(mut s, "flood", "h-flood", TIER_FOUNDING)
+    // Phase 1: maximal Kimi demand burns through the founding budget.
+    for _t in 0..200 {
+        s.queues[qi].score = 5.0 // floor-only band (TRD §2.4)
+        for _n in 0..8 {
+            let _ = store_submit(mut s, "flood", "kimi-pro", "attack", 200000, "")
+        }
+        loop {
+            if run_one(mut s, 200000) == 0 {
+                break
+            }
+        }
+        store_tick(mut s)
+    }
+    // Phase 2: small jobs drain the maintenance tranche hour by hour.
+    for _t in 0..100 {
+        s.queues[qi].score = 5.0
+        for _n in 0..64 {
+            let _ = store_submit(mut s, "flood", "deepseek-flash", "trickle", 1000, "")
+        }
+        loop {
+            if run_one(mut s, 1000) == 0 {
+                break
+            }
+        }
+        store_tick(mut s)
+    }
+    let served = store_queue_served(s, "flood")
+    // it burned through the FOUNDING budget into maintenance...
+    assert served > store_budget_tier(TIER_FOUNDING, DEFAULT_RATIO)
+    // ...but never past the founding bound: the global floor rate
+    // changed the queue's speed, not its wallet
+    assert served * DEFAULT_RATIO <= 0.95 * NET_FOUNDING + 0.01
+    assert store_worst_cost_fraction(s) <= 0.95 + 0.001
 }
 
 test "cached_tokens: priced at 10% of list, and the claim is CAPPED at prompt_tokens" {
@@ -1533,6 +1643,9 @@ test "solvency: a flooding FOUNDING queue can never cost more than 95% of foundi
     // against a founding queue alone. The bound that must hold is
     // 0.95 x $193.90 — if the controller silently used the standard
     // budget/maintenance anywhere, realized cost would blow past it.
+    // (Since the Jan 1, 2027 global-floor amendment this run also
+    // accrues floor entitlement at the standard rate by design; the
+    // dedicated floor-band flood below isolates that path.)
     let s = Store.new(DEFAULT_RATIO)
     let _ = store_add_queue_tier(mut s, "flood", "h-flood", TIER_FOUNDING)
     for _t in 0..200 {

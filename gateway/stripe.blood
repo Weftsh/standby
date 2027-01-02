@@ -30,14 +30,21 @@ pub const STRIPE_TOLERANCE_SECS: u64 = 300 // Stripe's recommended 5 minutes
 
 // Constant-time string equality: the comparison time must not leak how
 // many leading bytes matched. Lengths are compared first (signature
-// length is not secret — it is in the header).
+// length is not secret — it is in the header). Differences accumulate
+// with OR, never XOR: XOR accumulation CANCELS — two positions whose
+// byte-differences are equal XOR back to zero, so unequal strings
+// whose per-byte diffs XOR to 0 compared equal (e.g. "ab" vs "ba").
+// For hex signatures that slip admitted ~3.6% of wrong-secret
+// signatures in simulation (and flaked smoke phase 18 for real on
+// Jan 1, 2027). OR accumulation is still constant-time: same loop, no
+// early exit — but any single differing byte sticks forever.
 pub fn stripe_ct_eq(a: str, b: str) -> bool {
     if a.len() != b.len() {
         return false
     }
     let acc: u8 = 0
     for i in 0..a.len() {
-        acc = acc ^ (a.byte(i) ^ b.byte(i))
+        acc = acc | (a.byte(i) ^ b.byte(i))
     }
     acc == 0
 }
@@ -346,6 +353,27 @@ test "stripe ct_eq: equality without a length or content shortcut" {
     assert !stripe_ct_eq("abc", "abd")
     assert !stripe_ct_eq("abc", "abcd")
     assert !stripe_ct_eq("abcd", "abc")
+    // Regression (Jan 1, 2027): XOR accumulation cancelled — a
+    // transposition has equal per-byte diffs that XOR back to zero,
+    // so these compared EQUAL under the old accumulator
+    assert !stripe_ct_eq("ab", "ba")
+    assert !stripe_ct_eq("db1ac66d", "ea4c1311")
+}
+
+test "stripe check: a wrong-secret signature whose diffs XOR-cancel is still rejected" {
+    // Regression for the smoke phase-18 flake (Jan 1, 2027): this
+    // body/timestamp pair was found by search — the signature made
+    // with whsec_wrong_secret (ea4c1311...) differs from the correct
+    // one (db1ac66d...) in a pattern whose per-byte XORs cancel to
+    // zero, so the old XOR-accumulating compare returned STRIPE_OK
+    // and the gateway provisioned a queue for an unauthenticated
+    // delivery. With OR accumulation it is a plain mismatch.
+    let body = "cancel-case-13"
+    let header = signed_header("whsec_wrong_secret", 1767225600, body)
+    assert stripe_check("whsec_smoke_test_secret", header, body, 1767225600) == STRIPE_MISMATCH
+    // and the genuinely correct signature for the same pair verifies
+    let good = signed_header("whsec_smoke_test_secret", 1767225600, body)
+    assert stripe_check("whsec_smoke_test_secret", good, body, 1767225600) == STRIPE_OK
 }
 
 fn signed_header(secret: str, t: u64, body: str) -> str {

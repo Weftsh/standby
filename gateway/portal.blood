@@ -143,7 +143,7 @@ fn portal_queue_json(s: Store, qi: u64, role: str, now_ns: u64) -> str {
             speed.push_str("{\"tok_per_sec\": ${round_u64(burst)}, \"mode\": \"burst\"}")
         }
     } else {
-        speed.push_str("{\"tok_per_sec\": ${round_u64(portal_floor_toks(q, model))}, \"mode\": \"floor\"}")
+        speed.push_str("{\"tok_per_sec\": ${round_u64(portal_floor_toks(s, model))}, \"mode\": \"floor\"}")
     }
     let out = std.bytes.Bytes.with_capacity(1024)
     out.push_str("{\"id\": \"${json_escape(q.id)}\", \"name\": \"${json_escape(q.id)}\", \"model\": \"${json_escape(model)}\", \"role\": \"${json_escape(role)}\", \"status\": \"${status}\", \"priority_score\": ${round_u64(q.score)}, \"tokens_served_this_month\": ${store_queue_month_tokens(s, q.id)}, \"speed_now\": ${speed.to_str() ?? "{}"}, \"concurrent_streams\": {\"cap\": ${CONCURRENCY_CAP}, \"in_flight\": ${q.in_flight}}, \"members\": [")
@@ -232,7 +232,7 @@ fn portal_status_json(s: Store, user_id: u64, now_ns: u64) -> str {
     } else {
         out.push_str("${round_u64(burst)}")
     }
-    out.push_str(", \"floor_tok_per_sec\": ${round_u64(portal_floor_toks_budget(store_budget(s.ratio), "deepseek-flash"))}")
+    out.push_str(", \"floor_tok_per_sec\": ${round_u64(portal_floor_toks(s, "deepseek-flash"))}")
     let mine = Vec.new<str>()
     for i in 0..s.members.len() {
         if s.members[i].user_id == user_id {
