@@ -56,8 +56,11 @@ gateway/          the Standby gateway app (Blood)
     stripe_convert.py operator tool: converts a deposit into a Stripe
                       subscription (see "Recurring billing")
     fake_stripe.py    fake Stripe API responder for the billing smoke
+    canary_provider.py configurable canary/trust stub provider for the
+                      smoke test (honest / cache-liar / needle-fail /
+                      claim-inflation behaviors)
     mock_oauth.py     mock OAuth provider (GitHub/Google shapes) for smoke
-    smoke.sh          end-to-end smoke, phases 1-48: core lifecycle and
+    smoke.sh          end-to-end smoke, phases 1-54: core lifecycle and
                       crash recovery, Stripe provisioning, OAuth login,
                       portal serving, the hardening fixes, PRD fix
                       pass 1, the portal API, and recurring billing
@@ -221,7 +224,7 @@ gateway/check.sh
    and running, then `standby_test` is dropped, recreated, and given
    `db/schema.sql` (the smoke test does the same for `standby_smoke`)
 2. `blood check` — type + ownership + linear-resource checking
-3. `blood test` — the full unit suite (54 tests): solvency bound (a flooding queue can
+3. `blood test` — the full unit suite (66 tests): solvency bound (a flooding queue can
    never cost more than 0.95 x net revenue — at BOTH price tiers,
    including a founding queue flooded under the global floor rate),
    maintenance whole-job gate,
@@ -244,9 +247,14 @@ gateway/check.sh
    parsing, login/linking/expiry/logout, session-vs-key separation),
    and the portal derivation suite (status bands, month-sum
    rollover, median wait from real stamps, global floor
-   conversion — one rate for both tiers, burst telemetry rule)
+   conversion — one rate for both tiers, burst telemetry rule),
+   the canary/trust suite (verdict scoring, eligibility gate,
+   cross-check penalty, trust persistence through replay +
+   snapshot), and the subscription lifecycle suite (conversion
+   requested once, post-back, paid / past_due-grace / canceled +
+   revoke, idempotent replay)
 4. `blood build` — produces `gateway/standby_gateway`
-5. `tools/smoke.sh` — boots the real server (on Postgres) and asserts 43 phases, in order:
+5. `tools/smoke.sh` — boots the real server (on Postgres) and asserts 54 phases, in order:
    phases 1-14, the core: auth negatives (no key / bad key /
    admin-token misuse -> 401), provisioning through the admin
    endpoint, the milestone-1 round trip (bounded-hold 429 +

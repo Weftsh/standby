@@ -56,10 +56,10 @@ data: [DONE]
 {"ok": true, "queue": "other"}
 == 9. queue status + metrics (pre-kill snapshot of truth) ==
 {"queue": "smoke", "score": 99.9998425, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 3}
-{"tick": 0, "queues": 2, "jobs": 3, "ledger_entries": 3, "providers": 1, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 1.429160651680759e-7, "gateway_tokens_total": 21, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0}}
+{"tick": 0, "queues": 2, "jobs": 3, "ledger_entries": 3, "providers": 1, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 1.429160651680759e-7, "gateway_tokens_total": 21, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0}, "trust": []}
 == 10. leave one job queued and one in-flight, then kill -9 ==
 {"id": 4, "object": "job", "status": "running", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "prompt_tokens": 4, "cached_tokens": 0, "value_cents": 0, "result": null}
-server killed (pid was 15369)
+server killed (pid was 25849)
 == 11. restart: state, ledger, keys and revocation all survive ==
 NOTICE:  relation "standby_events" already exists, skipping
 NOTICE:  relation "standby_snapshots" already exists, skipping
@@ -74,7 +74,7 @@ state restored from Postgres: 2 queue(s), 5 job(s), 3 ledger entries, next event
 WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
 stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
 {"queue": "smoke", "score": 99.9998425, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 3}
-{"tick": 0, "queues": 2, "jobs": 5, "ledger_entries": 3, "providers": 0, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 1.429160651680759e-7, "gateway_tokens_total": 21, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0}}
+{"tick": 0, "queues": 2, "jobs": 5, "ledger_entries": 3, "providers": 0, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 1.429160651680759e-7, "gateway_tokens_total": 21, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0}, "trust": []}
 {"id": 4, "object": "job", "status": "failed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "prompt_tokens": 4, "cached_tokens": 0, "value_cents": 0, "result": null}
 {"id": 4, "object": "job", "status": "failed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 0, "reported_tokens": 0, "prompt_tokens": 4, "cached_tokens": 0, "value_cents": 0, "result": null}
 == 12. reattach to a pre-crash completed job: 410, the result is gone by design ==
@@ -101,7 +101,7 @@ pulled job 7 model=deepseek-flash queue=smoke
 stub provider finished: 2 job(s)
 {"id": 6, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "prompt_tokens": 4, "cached_tokens": 0, "value_cents": 0, "result": "The queue wait is over: generation complete."}
 {"id": 7, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "prompt_tokens": 5, "cached_tokens": 0, "value_cents": 0, "result": "The queue wait is over: generation complete."}
-{"tick": 0, "queues": 2, "jobs": 7, "ledger_entries": 5, "providers": 1, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 2.211796246648794e-7, "gateway_tokens_total": 35, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0}}
+{"tick": 0, "queues": 2, "jobs": 7, "ledger_entries": 5, "providers": 1, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 2.211796246648794e-7, "gateway_tokens_total": 35, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0}, "trust": []}
 {"queue": "smoke", "score": 99.99975625, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 5}
 == 14. snapshot path: tiny snapshot cadence, kill -9, reboot ==
 NOTICE:  relation "standby_events" already exists, skipping
@@ -138,7 +138,7 @@ WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) �
 stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
 {"queue": "smoke", "score": 99.9997225, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 6}
 {"id": 8, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "prompt_tokens": 2, "cached_tokens": 0, "value_cents": 0, "result": null}
-{"tick": 0, "queues": 2, "jobs": 8, "ledger_entries": 6, "providers": 1, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 2.5180449577232424e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0}}
+{"tick": 0, "queues": 2, "jobs": 8, "ledger_entries": 6, "providers": 1, "deposits": 0, "stripe_events": 0, "worst_cost_fraction": 2.5180449577232424e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0}, "trust": []}
 == 15. stripe webhook: disabled without the secret -> 404 ==
 HTTP 404
 {"error": {"message": "stripe webhook is not enabled", "type": "standby_error"}}
@@ -159,11 +159,11 @@ HTTP 200
 {"received": true, "queue": "q-58a0d2bdc9d00881fa67a4c5"}
 deposit provisioned queue q-58a0d2bdc9d00881fa67a4c5; key delivered via outbox (0600)
 {"queue": "q-58a0d2bdc9d00881fa67a4c5", "score": 100.0, "served_cents": 0, "budget_cents": 28204, "in_flight": 0, "jobs_done": 0}
-{"tick": 0, "queues": 3, "jobs": 8, "ledger_entries": 6, "providers": 1, "deposits": 1, "stripe_events": 1, "worst_cost_fraction": 2.5180449577232424e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0}}
+{"tick": 0, "queues": 3, "jobs": 8, "ledger_entries": 6, "providers": 1, "deposits": 1, "stripe_events": 1, "worst_cost_fraction": 2.5180449577232424e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0}, "trust": []}
 == 17. stripe webhook: redelivery of the same event provisions nothing twice ==
 HTTP 200
 {"received": true, "duplicate": true}
-{"tick": 0, "queues": 3, "jobs": 8, "ledger_entries": 6, "providers": 1, "deposits": 1, "stripe_events": 1, "worst_cost_fraction": 2.5180449577232424e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0}}
+{"tick": 0, "queues": 3, "jobs": 8, "ledger_entries": 6, "providers": 1, "deposits": 1, "stripe_events": 1, "worst_cost_fraction": 2.5180449577232424e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0}, "trust": []}
 == 18. stripe webhook: bad signature / stale / wrong product / other type ==
 HTTP 400
 {"error": {"message": "stripe signature verification failed", "type": "standby_error"}}
@@ -177,7 +177,7 @@ HTTP 200
 {"received": true, "ignored": "product"}
 HTTP 200
 {"received": true, "ignored": "event type"}
-{"tick": 0, "queues": 3, "jobs": 8, "ledger_entries": 6, "providers": 1, "deposits": 1, "stripe_events": 1, "worst_cost_fraction": 2.5180449577232424e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0}}
+{"tick": 0, "queues": 3, "jobs": 8, "ledger_entries": 6, "providers": 1, "deposits": 1, "stripe_events": 1, "worst_cost_fraction": 2.5180449577232424e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0}, "trust": []}
 == 19. stripe webhook: deposits survive kill -9; redelivery stays deduped ==
 NOTICE:  relation "standby_events" already exists, skipping
 NOTICE:  relation "standby_snapshots" already exists, skipping
@@ -191,13 +191,13 @@ standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
 state restored from Postgres: 3 queue(s), 8 job(s), 6 ledger entries, next event seq 25
 WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
 stripe webhook enabled: POST /webhooks/stripe provisions for product prod_Vv1006Q5ezbk8u
-{"tick": 0, "queues": 3, "jobs": 8, "ledger_entries": 6, "providers": 1, "deposits": 1, "stripe_events": 1, "worst_cost_fraction": 2.5180449577232424e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0}}
+{"tick": 0, "queues": 3, "jobs": 8, "ledger_entries": 6, "providers": 1, "deposits": 1, "stripe_events": 1, "worst_cost_fraction": 2.5180449577232424e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0}, "trust": []}
 HTTP 200
 {"received": true, "duplicate": true}
 {"queue": "q-58a0d2bdc9d00881fa67a4c5", "score": 100.0, "served_cents": 0, "budget_cents": 28204, "in_flight": 0, "jobs_done": 0}
 HTTP 200
 {"received": true, "queue": "q-a085912300c6e44294519796"}
-{"tick": 0, "queues": 4, "jobs": 8, "ledger_entries": 6, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 2.5180449577232424e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0}}
+{"tick": 0, "queues": 4, "jobs": 8, "ledger_entries": 6, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 2.5180449577232424e-7, "gateway_tokens_total": 42, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0}, "trust": []}
 mock-oauth: listening on 127.0.0.1:8796
 == mock oauth provider up on http://127.0.0.1:8796 ==
 == 20. OAuth e2e: GitHub login through the mock provider ==
@@ -224,7 +224,7 @@ mock-oauth: google token: code mock-google-7 exchanged -> mock-at-google-8
 mock-oauth: google userinfo -> {'sub': 'g-888', 'email': 'dev@example.com', 'email_verified': False, 'name': 'Copy Cat'}
 {"user": {"id": 2, "email": "", "display_name": "Copy Cat"}, "identities": [{"provider": "google", "subject": "g-888"}], "queues": []}
 == 23. queue membership: provisioning with an OAuth owner ==
-{"queue": "portalq", "api_key": "sk-standby-7f10b5a5bc3c84506290d9b100f15aa3ac830990d4a714c4", "tier": "standard", "owner_user_id": 1}
+{"queue": "portalq", "api_key": "sk-standby-03dd8ad536406ad3b0c6b128ee9dce6d36a7cb3ccf8667bc", "tier": "standard", "owner_user_id": 1}
 {"user": {"id": 1, "email": "dev@example.com", "display_name": "Dev One"}, "identities": [{"provider": "github", "subject": "424242"}, {"provider": "google", "subject": "g-777"}], "queues": [{"queue": "portalq", "role": "owner"}]}
 == 24. OAuth session survives kill -9; logout revokes ==
 NOTICE:  relation "standby_events" already exists, skipping
@@ -292,7 +292,7 @@ pulled job 11 model=deepseek-flash queue=smoke
   complete (reported_tokens=999999) -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
 stub provider finished: 1 job(s)
 {"id": 11, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 7, "reported_tokens": 999999, "prompt_tokens": 2, "cached_tokens": 0, "value_cents": 0, "result": "The queue wait is over: generation complete."}
-{"tick": 0, "queues": 5, "jobs": 11, "ledger_entries": 9, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 3.7090121674572085e-7, "gateway_tokens_total": 63, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0}}
+{"tick": 0, "queues": 5, "jobs": 11, "ledger_entries": 9, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 3.7090121674572085e-7, "gateway_tokens_total": 63, "cached_tokens_total": 0, "cached_tokens_by_queue": {"smoke": 0, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0}, "trust": []}
 == 28. lease extension: a slow-but-alive provider keeps its job past the nominal lease ==
 {"counted_total": 2}
 {"counted_total": 5}
@@ -301,10 +301,10 @@ stub provider finished: 1 job(s)
 == 29. cached_tokens: priced at 10% of list, claim CAPPED at prompt_tokens ==
 {"ok": true, "gateway_tokens": 3, "value_cents": 0}
 {"id": 13, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 3, "reported_tokens": 3, "prompt_tokens": 2000, "cached_tokens": 1234, "value_cents": 0, "result": "alpha beta gamma"}
-{"tick": 0, "queues": 5, "jobs": 13, "ledger_entries": 11, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 3.4381521963291407e-6, "gateway_tokens_total": 73, "cached_tokens_total": 1234, "cached_tokens_by_queue": {"smoke": 1234, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0}}
+{"tick": 0, "queues": 5, "jobs": 13, "ledger_entries": 11, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 3.4381521963291407e-6, "gateway_tokens_total": 73, "cached_tokens_total": 1234, "cached_tokens_by_queue": {"smoke": 1234, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0}, "trust": []}
 {"ok": true, "gateway_tokens": 2, "value_cents": 0}
 {"id": 14, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "smoke", "gateway_tokens": 2, "reported_tokens": 999999, "prompt_tokens": 2, "cached_tokens": 2, "value_cents": 0, "result": "delta epsilon"}
-{"tick": 0, "queues": 5, "jobs": 14, "ledger_entries": 12, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 3.4456382759331827e-6, "gateway_tokens_total": 75, "cached_tokens_total": 1236, "cached_tokens_by_queue": {"smoke": 1236, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0}}
+{"tick": 0, "queues": 5, "jobs": 14, "ledger_entries": 12, "providers": 1, "deposits": 2, "stripe_events": 2, "worst_cost_fraction": 3.4456382759331827e-6, "gateway_tokens_total": 75, "cached_tokens_total": 1236, "cached_tokens_by_queue": {"smoke": 1236, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0}, "trust": []}
 == 30. chat completions: a 4-message conversation reaches the provider whole (Fix C) ==
 {"job_id": 15, "model": "deepseek-flash", "queue": "smoke", "prompt": "[{\"role\": \"system\", \"content\": \"be terse\"}, {\"role\": \"user\", \"content\": \"first question\"}, {\"role\": \"assistant\", \"content\": \"first answer\"}, {\"role\": \"user\", \"content\": \"second question\"}]", "max_tokens": 1024}
 {"id": "chatcmpl-15", "object": "chat.completion", "created": 0, "model": "deepseek-flash", "choices": [{"index": 0, "message": {"role": "assistant", "content": "all four turns seen"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24, "prompt_tokens_details": {"cached_tokens": 0}}}
@@ -363,7 +363,7 @@ stub provider finished: 1 job(s)
 == 34. refunds revoke: charge.refunded kills the deposit queue's key (Fix F) ==
 HTTP 200
 {"received": true, "queue": "q-a03f2d786641a1bc709e45e1"}
-{"tick": 0, "queues": 6, "jobs": 20, "ledger_entries": 16, "providers": 1, "deposits": 3, "stripe_events": 3, "worst_cost_fraction": 0.0003201850690864095, "gateway_tokens_total": 96, "cached_tokens_total": 6236, "cached_tokens_by_queue": {"smoke": 6236, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0, "q-a03f2d786641a1bc709e45e1": 0}}
+{"tick": 0, "queues": 6, "jobs": 20, "ledger_entries": 16, "providers": 1, "deposits": 3, "stripe_events": 3, "worst_cost_fraction": 0.0003201850690864095, "gateway_tokens_total": 96, "cached_tokens_total": 6236, "cached_tokens_by_queue": {"smoke": 6236, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0, "q-a03f2d786641a1bc709e45e1": 0}, "trust": []}
 HTTP 200
 {"received": true, "refunded": "q-a03f2d786641a1bc709e45e1"}
 HTTP 200
@@ -371,9 +371,9 @@ HTTP 200
 HTTP 200
 {"received": true, "ignored": "refund unmatched"}
 == 35. admin provisioning tiers: founding gets the founding budget, default is standard (Fix B) ==
-{"queue": "founding-q", "api_key": "sk-standby-ef8473b29aeb45388541cbe5b3a645f0ed950cd1350f342a", "tier": "founding"}
+{"queue": "founding-q", "api_key": "sk-standby-b9eff332444057db52888f70a5f24b9ab80d8414c1a160ec", "tier": "founding"}
 {"queue": "founding-q", "score": 100.0, "served_cents": 0, "budget_cents": 28204, "in_flight": 0, "jobs_done": 0}
-{"queue": "standard-q", "api_key": "sk-standby-85d395e37f3624017c32c10c42ce10dc4e7aa80ece170ba2", "tier": "standard"}
+{"queue": "standard-q", "api_key": "sk-standby-a4791367401a31cb2717df0e16cfd0dc067fd1451ebed5c8", "tier": "standard"}
 {"queue": "standard-q", "score": 100.0, "served_cents": 0, "budget_cents": 35265, "in_flight": 0, "jobs_done": 0}
 NOTICE:  relation "standby_events" already exists, skipping
 NOTICE:  relation "standby_snapshots" already exists, skipping
@@ -393,10 +393,10 @@ mock-oauth: github authorize -> code mock-github-9 (persona 424242)
 mock-oauth: github token: code mock-github-9 exchanged -> mock-at-github-10
 mock-oauth: github userinfo -> {'id': 424242, 'login': 'dev-one', 'name': 'Dev One', 'email': 'dev@example.com', 'email_verified': True}
 {"user": {"id": 1, "email": "dev@example.com", "display_name": "Dev One"}, "identities": [{"provider": "github", "subject": "424242"}, {"provider": "google", "subject": "g-777"}], "queues": [{"queue": "portalq", "role": "owner"}]}
-{"user": {"id": 1, "email": "dev@example.com", "display_name": "Dev One", "created_at": 1798849576}, "identities": [{"provider": "github", "linked": true, "email": "dev@example.com"}, {"provider": "google", "linked": true, "email": "dev@example.com"}], "sessions": [{"id": 2, "created_at": 1798849577, "last_seen_at": 1798849577, "current": false}, {"id": 4, "created_at": 1798849596, "last_seen_at": 1798849596, "current": true}]}
+{"user": {"id": 1, "email": "dev@example.com", "display_name": "Dev One", "created_at": 1798850834}, "identities": [{"provider": "github", "linked": true, "email": "dev@example.com"}, {"provider": "google", "linked": true, "email": "dev@example.com"}], "sessions": [{"id": 2, "created_at": 1798850834, "last_seen_at": 1798850834, "current": false}, {"id": 4, "created_at": 1798850853, "last_seen_at": 1798850853, "current": true}]}
 == 37. portal API: queue creation returns the key once; listing is honest ==
-{"queue": {"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "de82", "created_at": 1798849596, "revoked": false}]}, "api_key": "sk-standby-21f786e44e0241ac0824a03867ce8f7dbacee7f8ed6cde82"}
-{"queues": [{"id": "portalq", "name": "portalq", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "14c4", "created_at": 1798849577, "revoked": false}]}, {"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "de82", "created_at": 1798849596, "revoked": false}]}]}
+{"queue": {"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "96e6", "created_at": 1798850853, "revoked": false}], "plan": {"tier": "standard", "price_cents": 25000, "subscription": null}}, "api_key": "sk-standby-cadc0acddb35162f237c977d6b0653d4fb1070f135d096e6"}
+{"queues": [{"id": "portalq", "name": "portalq", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "67bc", "created_at": 1798850834, "revoked": false}], "plan": {"tier": "standard", "price_cents": 25000, "subscription": null}}, {"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "96e6", "created_at": 1798850853, "revoked": false}], "plan": {"tier": "standard", "price_cents": 25000, "subscription": null}}]}
 == 38. portal API: a real completion moves tokens by exactly the gateway count ==
 heartbeat -> 200
 pulled job 21 model=deepseek-flash queue=portal-main
@@ -406,10 +406,10 @@ pulled job 21 model=deepseek-flash queue=portal-main
   complete (reported_tokens=999999) -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
 stub provider finished: 1 job(s)
 {"id": 21, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "portal-main", "gateway_tokens": 7, "reported_tokens": 999999, "prompt_tokens": 3, "cached_tokens": 0, "value_cents": 0, "result": "The queue wait is over: generation complete."}
-{"queues": [{"id": "portalq", "name": "portalq", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "14c4", "created_at": 1798849577, "revoked": false}]}, {"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 7, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "de82", "created_at": 1798849596, "revoked": false}]}]}
-{"burst_tok_per_sec": null, "floor_tok_per_sec": 91, "median_wait_secs": 0, "queues": 2}
+{"queues": [{"id": "portalq", "name": "portalq", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "67bc", "created_at": 1798850834, "revoked": false}], "plan": {"tier": "standard", "price_cents": 25000, "subscription": null}}, {"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 7, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "96e6", "created_at": 1798850853, "revoked": false}], "plan": {"tier": "standard", "price_cents": 25000, "subscription": null}}]}
+{"burst_tok_per_sec": null, "floor_tok_per_sec": 91, "median_wait_secs": 0, "queues": 2, "trust": {"tracked": 0, "eligible": 0}}
 {"ok": true}
-{"burst_tok_per_sec": 813, "floor_tok_per_sec": 91, "median_wait_secs": 0, "queues": 2}
+{"burst_tok_per_sec": 813, "floor_tok_per_sec": 91, "median_wait_secs": 0, "queues": 2, "trust": {"tracked": 0, "eligible": 0}}
 == 39. portal API: a second user sees none of the first user's queues ==
 mock-oauth: persona set for github: {'subject': '555555', 'email': 'second@example.com', 'email_verified': True, 'name': 'Second User'}
 mock-oauth: github authorize -> code mock-github-11 (persona 555555)
@@ -417,7 +417,7 @@ mock-oauth: github token: code mock-github-11 exchanged -> mock-at-github-12
 mock-oauth: github userinfo -> {'id': 555555, 'login': 'second-user', 'name': 'Second User', 'email': 'second@example.com', 'email_verified': True}
 {"user": {"id": 3, "email": "second@example.com", "display_name": "Second User"}, "identities": [{"provider": "github", "subject": "555555"}], "queues": []}
 {"queues": []}
-{"burst_tok_per_sec": 813, "floor_tok_per_sec": 91, "median_wait_secs": null, "queues": 0}
+{"burst_tok_per_sec": 813, "floor_tok_per_sec": 91, "median_wait_secs": null, "queues": 0, "trust": {"tracked": 0, "eligible": 0}}
 == 40. portal API: viewer gets 403 on revoke; owner's revoke kills the key ==
 NOTICE:  relation "standby_events" already exists, skipping
 NOTICE:  relation "standby_snapshots" already exists, skipping
@@ -431,9 +431,9 @@ standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
 state restored from Postgres: 9 queue(s), 21 job(s), 17 ledger entries, next event seq 69
 WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
 stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
-{"queues": [{"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "viewer", "status": "serving", "priority_score": 100, "tokens_served_this_month": 7, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}, {"user_id": 3, "user": "Second User", "email": "second@example.com", "role": "viewer"}], "keys": [{"id": "1", "suffix": "de82", "created_at": 1798849596, "revoked": false}]}]}
+{"queues": [{"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "viewer", "status": "serving", "priority_score": 100, "tokens_served_this_month": 7, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}, {"user_id": 3, "user": "Second User", "email": "second@example.com", "role": "viewer"}], "keys": [{"id": "1", "suffix": "96e6", "created_at": 1798850853, "revoked": false}], "plan": {"tier": "standard", "price_cents": 25000, "subscription": null}}]}
 {"ok": true, "queue": "portal-main", "revoked": true}
-{"queues": [{"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 7, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}, {"user_id": 3, "user": "Second User", "email": "second@example.com", "role": "viewer"}], "keys": [{"id": "1", "suffix": "de82", "created_at": 1798849596, "revoked": true}]}, {"id": "portalq", "name": "portalq", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "14c4", "created_at": 1798849577, "revoked": false}]}]}
+{"queues": [{"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 7, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}, {"user_id": 3, "user": "Second User", "email": "second@example.com", "role": "viewer"}], "keys": [{"id": "1", "suffix": "96e6", "created_at": 1798850853, "revoked": true}], "plan": {"tier": "standard", "price_cents": 25000, "subscription": null}}, {"id": "portalq", "name": "portalq", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "67bc", "created_at": 1798850834, "revoked": false}], "plan": {"tier": "standard", "price_cents": 25000, "subscription": null}}]}
 == 41. portal API: session revocation is scoped to the owner ==
 mock-oauth: github authorize -> code mock-github-13 (persona 555555)
 mock-oauth: github token: code mock-github-13 exchanged -> mock-at-github-14
@@ -459,9 +459,206 @@ mock-oauth: github authorize -> code mock-github-15 (persona 424242)
 mock-oauth: github token: code mock-github-15 exchanged -> mock-at-github-16
 mock-oauth: github userinfo -> {'id': 424242, 'login': 'dev-one', 'name': 'Dev One', 'email': 'dev@example.com', 'email_verified': True}
 {"user": {"id": 1, "email": "dev@example.com", "display_name": "Dev One"}, "identities": [{"provider": "github", "subject": "424242"}, {"provider": "google", "subject": "g-777"}], "queues": [{"queue": "portal-main", "role": "owner"}, {"queue": "portalq", "role": "owner"}, {"queue": "q-58a0d2bdc9d00881fa67a4c5", "role": "owner"}]}
-{"queue": "floor-std", "api_key": "sk-standby-c8590dc35093daf497a09f8626c51f8fc9b4952bb2050eb4", "tier": "standard", "owner_user_id": 1}
+{"queue": "floor-std", "api_key": "sk-standby-65d8fdf2e2a14665a99cd9ee4d4d69aa3f98e505ebfaed6a", "tier": "standard", "owner_user_id": 1}
 burned q-58a0d2bdc9d00881fa67a4c5 into the floor band with 9 kimi-pro jobs
 burned floor-std into the floor band with 9 kimi-pro jobs
-{"queues": [{"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 7, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}, {"user_id": 3, "user": "Second User", "email": "second@example.com", "role": "viewer"}], "keys": [{"id": "1", "suffix": "de82", "created_at": 1798849596, "revoked": true}]}, {"id": "portalq", "name": "portalq", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "14c4", "created_at": 1798849577, "revoked": false}]}, {"id": "q-58a0d2bdc9d00881fa67a4c5", "name": "q-58a0d2bdc9d00881fa67a4c5", "model": "kimi-pro", "role": "owner", "status": "at floor", "priority_score": 0, "tokens_served_this_month": 9, "speed_now": {"tok_per_sec": 15, "mode": "floor"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "1af7", "created_at": 1798849574, "revoked": false}]}, {"id": "floor-std", "name": "floor-std", "model": "kimi-pro", "role": "owner", "status": "at floor", "priority_score": 0, "tokens_served_this_month": 9, "speed_now": {"tok_per_sec": 15, "mode": "floor"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "0eb4", "created_at": 1798849598, "revoked": false}]}]}
-{"burst_tok_per_sec": null, "floor_tok_per_sec": 91, "median_wait_secs": 0, "queues": 4}
+{"queues": [{"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 7, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}, {"user_id": 3, "user": "Second User", "email": "second@example.com", "role": "viewer"}], "keys": [{"id": "1", "suffix": "96e6", "created_at": 1798850853, "revoked": true}], "plan": {"tier": "standard", "price_cents": 25000, "subscription": null}}, {"id": "portalq", "name": "portalq", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "67bc", "created_at": 1798850834, "revoked": false}], "plan": {"tier": "standard", "price_cents": 25000, "subscription": null}}, {"id": "q-58a0d2bdc9d00881fa67a4c5", "name": "q-58a0d2bdc9d00881fa67a4c5", "model": "kimi-pro", "role": "owner", "status": "at floor", "priority_score": 0, "tokens_served_this_month": 9, "speed_now": {"tok_per_sec": 15, "mode": "floor"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "703e", "created_at": 1798850832, "revoked": false}], "plan": {"tier": "founding", "price_cents": 20000, "subscription": null}}, {"id": "floor-std", "name": "floor-std", "model": "kimi-pro", "role": "owner", "status": "at floor", "priority_score": 0, "tokens_served_this_month": 9, "speed_now": {"tok_per_sec": 15, "mode": "floor"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "ed6a", "created_at": 1798850856, "revoked": false}], "plan": {"tier": "standard", "price_cents": 25000, "subscription": null}}]}
+{"burst_tok_per_sec": null, "floor_tok_per_sec": 91, "median_wait_secs": 0, "queues": 4, "trust": {"tracked": 0, "eligible": 0}}
+== 44. canary: an honest provider earns trust and eligibility; probes never bill a queue ==
+NOTICE:  relation "standby_events" already exists, skipping
+NOTICE:  relation "standby_snapshots" already exists, skipping
+NOTICE:  relation "users" already exists, skipping
+NOTICE:  relation "oauth_identities" already exists, skipping
+NOTICE:  relation "sessions" already exists, skipping
+NOTICE:  relation "sessions_user_idx" already exists, skipping
+NOTICE:  relation "queue_members" already exists, skipping
+NOTICE:  relation "queue_members_user_idx" already exists, skipping
+standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
+state restored from Postgres: 10 queue(s), 39 job(s), 35 ledger entries, next event seq 125
+canary prober enabled: one probe round per provider+model every 1s; providers under trust 0.6 serve canary traffic only
+WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
+stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
+heartbeat -> 200
+job 41 queue=__canary__ claim=0 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+job 42 queue=__canary__ claim=927 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+job 43 queue=__canary__ claim=0 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+job 40 queue=canaryq43 claim=0 -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
+canary provider canary-honest finished: 4 job(s)
+{"tick": 0, "queues": 12, "jobs": 43, "ledger_entries": 36, "providers": 2, "deposits": 3, "stripe_events": 4, "worst_cost_fraction": 0.11487903326456936, "gateway_tokens_total": 128, "cached_tokens_total": 6236, "cached_tokens_by_queue": {"smoke": 6236, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0, "q-a03f2d786641a1bc709e45e1": 0, "founding-q": 0, "standard-q": 0, "portal-main": 0, "floor-std": 0, "canaryq43": 0, "__canary__": 0}, "trust": [{"provider": "canary-honest", "model": "deepseek-flash", "score": 0.7, "eligible": 1, "probes_passed": 2, "probes_failed": 0, "ttft_ewma_ns": 231966656.17999998, "delivered_tok_s_ewma": 1440.284789054962, "last_verdict": "pass", "last_cache_verdict": "pass", "cross_check_failed": 0}]}
+{"id": 40, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "canaryq43", "gateway_tokens": 7, "reported_tokens": 7, "prompt_tokens": 4, "cached_tokens": 0, "value_cents": 0, "result": "The queue wait is over: generation complete."}
+== 45. canary: a cache liar is caught by measurement and drained, but keeps receiving canaries ==
+heartbeat -> 200
+job 45 queue=__canary__ claim=927 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+job 46 queue=__canary__ claim=927 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+job 47 queue=__canary__ claim=0 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+canary provider canary-liar finished: 3 job(s)
+{"id": 44, "object": "job", "status": "queued", "model": "deepseek-flash", "queue": "canaryq44", "gateway_tokens": 0, "reported_tokens": 0, "prompt_tokens": 4, "cached_tokens": 0, "value_cents": 0, "result": null}
+heartbeat -> 200
+job 48 queue=__canary__ claim=0 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+job 49 queue=__canary__ claim=927 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+job 50 queue=__canary__ claim=0 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+job 44 queue=canaryq44 claim=0 -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
+canary provider canary-honest finished: 4 job(s)
+{"id": 44, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "canaryq44", "gateway_tokens": 7, "reported_tokens": 7, "prompt_tokens": 4, "cached_tokens": 0, "value_cents": 0, "result": "The queue wait is over: generation complete."}
+heartbeat -> 200
+job 51 queue=__canary__ claim=927 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+canary provider canary-liar finished: 1 job(s)
+== 46. canary: a needle-failing provider loses trust ==
+heartbeat -> 200
+job 52 queue=__canary__ claim=0 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+job 53 queue=__canary__ claim=927 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+job 54 queue=__canary__ claim=0 -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
+canary provider canary-needlefail finished: 3 job(s)
+== 47. canary: sustained over-claiming is penalized by the cross-check; recovery restores eligibility ==
+heartbeat -> 200
+job 55 queue=__canary__ claim=0 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+job 56 queue=__canary__ claim=927 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+job 57 queue=__canary__ claim=0 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+canary provider canary-flaky finished: 3 job(s)
+heartbeat -> 200
+job 58 queue=canaryq46 claim=4 -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
+job 59 queue=canaryq46 claim=4 -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
+job 60 queue=canaryq46 claim=4 -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
+canary provider canary-flaky finished: 3 job(s)
+heartbeat -> 200
+job 61 queue=__canary__ claim=927 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+job 62 queue=__canary__ claim=927 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+job 63 queue=__canary__ claim=0 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+canary provider canary-flaky finished: 3 job(s)
+heartbeat -> 200
+job 64 queue=__canary__ claim=0 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+job 65 queue=__canary__ claim=927 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+job 66 queue=__canary__ claim=0 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+canary provider canary-flaky finished: 3 job(s)
+heartbeat -> 200
+job 67 queue=__canary__ claim=0 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+job 68 queue=__canary__ claim=927 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+job 69 queue=__canary__ claim=0 -> {'ok': True, 'gateway_tokens': 1, 'value_cents': 0}
+canary provider canary-flaky finished: 3 job(s)
+heartbeat -> 200
+job 70 queue=canaryq46 claim=0 -> {'ok': True, 'gateway_tokens': 7, 'value_cents': 0}
+canary provider canary-flaky finished: 1 job(s)
+{"id": 70, "object": "job", "status": "completed", "model": "deepseek-flash", "queue": "canaryq46", "gateway_tokens": 7, "reported_tokens": 7, "prompt_tokens": 3, "cached_tokens": 0, "value_cents": 0, "result": "The queue wait is over: generation complete."}
+== 48. canary: trust scores survive a kill -9 restart ==
+NOTICE:  relation "standby_events" already exists, skipping
+NOTICE:  relation "standby_snapshots" already exists, skipping
+NOTICE:  relation "users" already exists, skipping
+NOTICE:  relation "oauth_identities" already exists, skipping
+NOTICE:  relation "sessions" already exists, skipping
+NOTICE:  relation "sessions_user_idx" already exists, skipping
+NOTICE:  relation "queue_members" already exists, skipping
+NOTICE:  relation "queue_members_user_idx" already exists, skipping
+standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
+state restored from Postgres: 13 queue(s), 45 job(s), 36 ledger entries, next event seq 171
+canary prober enabled: one probe round per provider+model every 1s; providers under trust 0.6 serve canary traffic only
+WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
+stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
+{"tick": 0, "queues": 13, "jobs": 45, "ledger_entries": 36, "providers": 1, "deposits": 3, "stripe_events": 4, "worst_cost_fraction": 0.11487903326456936, "gateway_tokens_total": 128, "cached_tokens_total": 6236, "cached_tokens_by_queue": {"smoke": 6236, "other": 0, "q-58a0d2bdc9d00881fa67a4c5": 0, "q-a085912300c6e44294519796": 0, "portalq": 0, "q-a03f2d786641a1bc709e45e1": 0, "founding-q": 0, "standard-q": 0, "portal-main": 0, "floor-std": 0, "canaryq43": 0, "canaryq44": 0, "canaryq46": 0}, "trust": [{"provider": "canary-honest", "model": "deepseek-flash", "score": 0.8999999999999999, "eligible": 1, "probes_passed": 4, "probes_failed": 0, "ttft_ewma_ns": 156720570.14474, "delivered_tok_s_ewma": 1870.3229357526475, "last_verdict": "pass", "last_cache_verdict": "pass", "cross_check_failed": 0}, {"provider": "canary-liar", "model": "deepseek-flash", "score": 0.30000000000000004, "eligible": 0, "probes_passed": 1, "probes_failed": 1, "ttft_ewma_ns": 356693160.9669999, "delivered_tok_s_ewma": 1651.4012338523182, "last_verdict": "pass", "last_cache_verdict": "hard_fail", "cross_check_failed": 0}, {"provider": "canary-needlefail", "model": "deepseek-flash", "score": 0.2, "eligible": 0, "probes_passed": 1, "probes_failed": 1, "ttft_ewma_ns": 232151282.52999997, "delivered_tok_s_ewma": 6062.591405198224, "last_verdict": "hard_fail", "last_cache_verdict": "pass", "cross_check_failed": 0}, {"provider": "canary-flaky", "model": "deepseek-flash", "score": 0.6, "eligible": 1, "probes_passed": 7, "probes_failed": 1, "ttft_ewma_ns": 132203330.66320266, "delivered_tok_s_ewma": 2082.87870173812, "last_verdict": "pass", "last_cache_verdict": "pass", "cross_check_failed": 0}]}
+== 49. recurring billing: convert endpoint — admin-only, exact parameters, repeat-safe ==
+NOTICE:  relation "standby_events" already exists, skipping
+NOTICE:  relation "standby_snapshots" already exists, skipping
+NOTICE:  relation "users" already exists, skipping
+NOTICE:  relation "oauth_identities" already exists, skipping
+NOTICE:  relation "sessions" already exists, skipping
+NOTICE:  relation "sessions_user_idx" already exists, skipping
+NOTICE:  relation "queue_members" already exists, skipping
+NOTICE:  relation "queue_members_user_idx" already exists, skipping
+standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
+state restored from Postgres: 13 queue(s), 45 job(s), 36 ledger entries, next event seq 171
+WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
+stripe webhook enabled: POST /webhooks/stripe provisions for product prod_Vv1006Q5ezbk8u
+{"ok": true, "converted": false, "conversion_requested": true, "deposit": "evt_smoke_1", "queue": "q-58a0d2bdc9d00881fa67a4c5", "email": "buyer@example.com", "customer": "cus_smoke_1", "session": "cs_test_smoke_1", "tier": "founding", "price": "price_1UtFqZLCbIzBqriMXar98jbT", "coupon": "standby-deposit-50", "amount_cents": 20000}
+{"ok": true, "converted": false, "conversion_requested": true, "deposit": "evt_smoke_1", "queue": "q-58a0d2bdc9d00881fa67a4c5", "email": "buyer@example.com", "customer": "cus_smoke_1", "session": "cs_test_smoke_1", "tier": "founding", "price": "price_1UtFqZLCbIzBqriMXar98jbT", "coupon": "standby-deposit-50", "amount_cents": 20000}
+== 50. recurring billing: the operator tool converts against a fake Stripe, exactly once ==
+Traceback (most recent call last):
+  File "/home/hatch/workspace/standby-repo-git/gateway/tools/fake_stripe.py", line 141, in <module>
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/socketserver.py", line 457, in __init__
+    self.server_bind()
+  File "/usr/lib/python3.12/http/server.py", line 136, in server_bind
+    socketserver.TCPServer.server_bind(self)
+  File "/usr/lib/python3.12/socketserver.py", line 473, in server_bind
+    self.socket.bind(self.server_address)
+OSError: [Errno 98] Address already in use
+{"ok": true, "subscription": "sub_fake_1", "status": "active", "current_period_end": 1802592000, "customer": "cus_smoke_1"}
+{"customers": [{"id": "cus_fake_1", "object": "customer", "email": "buyer@example.com", "metadata": {}}], "subscriptions": [{"id": "sub_fake_1", "object": "subscription", "customer": "cus_smoke_1", "status": "active", "current_period_start": 1800000000, "current_period_end": 1802592000, "metadata": {"standby_deposit": "evt_smoke_1", "standby_queue": "q-58a0d2bdc9d00881fa67a4c5"}, "items": {"object": "list", "data": [{"price": {"id": "price_1UtFqZLCbIzBqriMXar98jbT"}}]}, "discounts": [{"coupon": "standby-deposit-50"}]}], "creates": 1, "next_customer": 2, "next_sub": 2}
+{"ok": true, "converted": true, "deposit": "evt_smoke_1", "queue": "q-58a0d2bdc9d00881fa67a4c5", "subscription": "sub_fake_1", "status": "active", "current_period_end": 1802592000}
+{"ok": true, "already_converted": true, "subscription": "sub_fake_1", "status": "active"}
+== 51. recurring billing: the portal Plan row shows tier, price, status, renewal ==
+NOTICE:  relation "standby_events" already exists, skipping
+NOTICE:  relation "standby_snapshots" already exists, skipping
+NOTICE:  relation "users" already exists, skipping
+NOTICE:  relation "oauth_identities" already exists, skipping
+NOTICE:  relation "sessions" already exists, skipping
+NOTICE:  relation "sessions_user_idx" already exists, skipping
+NOTICE:  relation "queue_members" already exists, skipping
+NOTICE:  relation "queue_members_user_idx" already exists, skipping
+standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
+state restored from Postgres: 13 queue(s), 45 job(s), 36 ledger entries, next event seq 173
+WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
+stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
+mock-oauth: persona set for github: {'subject': '424242', 'email': 'dev@example.com', 'email_verified': True, 'name': 'Dev One'}
+mock-oauth: github authorize -> code mock-github-17 (persona 424242)
+mock-oauth: github token: code mock-github-17 exchanged -> mock-at-github-18
+mock-oauth: github userinfo -> {'id': 424242, 'login': 'dev-one', 'name': 'Dev One', 'email': 'dev@example.com', 'email_verified': True}
+{"user": {"id": 1, "email": "dev@example.com", "display_name": "Dev One"}, "identities": [{"provider": "github", "subject": "424242"}, {"provider": "google", "subject": "g-777"}], "queues": [{"queue": "floor-std", "role": "owner"}, {"queue": "portal-main", "role": "owner"}, {"queue": "portalq", "role": "owner"}, {"queue": "q-58a0d2bdc9d00881fa67a4c5", "role": "owner"}]}
+{"queues": [{"id": "floor-std", "name": "floor-std", "model": "kimi-pro", "role": "owner", "status": "at floor", "priority_score": 0, "tokens_served_this_month": 9, "speed_now": {"tok_per_sec": 15, "mode": "floor"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "ed6a", "created_at": 1798850856, "revoked": false}], "plan": {"tier": "standard", "price_cents": 25000, "subscription": null}}, {"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 7, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}, {"user_id": 3, "user": "Second User", "email": "second@example.com", "role": "viewer"}], "keys": [{"id": "1", "suffix": "96e6", "created_at": 1798850853, "revoked": true}], "plan": {"tier": "standard", "price_cents": 25000, "subscription": null}}, {"id": "portalq", "name": "portalq", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "67bc", "created_at": 1798850834, "revoked": false}], "plan": {"tier": "standard", "price_cents": 25000, "subscription": null}}, {"id": "q-58a0d2bdc9d00881fa67a4c5", "name": "q-58a0d2bdc9d00881fa67a4c5", "model": "kimi-pro", "role": "owner", "status": "at floor", "priority_score": 0, "tokens_served_this_month": 9, "speed_now": {"tok_per_sec": 15, "mode": "floor"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "703e", "created_at": 1798850832, "revoked": false}], "plan": {"tier": "founding", "price_cents": 20000, "subscription": {"id": "sub_fake_1", "status": "active", "next_renewal": 1802592000}}}]}
+{"tier": "founding", "price_cents": 20000, "subscription": {"id": "sub_fake_1", "status": "active", "next_renewal": 1802592000}}
+== 52. recurring billing: invoice.paid advances the period; updated syncs; redelivery dedupes ==
+NOTICE:  relation "standby_events" already exists, skipping
+NOTICE:  relation "standby_snapshots" already exists, skipping
+NOTICE:  relation "users" already exists, skipping
+NOTICE:  relation "oauth_identities" already exists, skipping
+NOTICE:  relation "sessions" already exists, skipping
+NOTICE:  relation "sessions_user_idx" already exists, skipping
+NOTICE:  relation "queue_members" already exists, skipping
+NOTICE:  relation "queue_members_user_idx" already exists, skipping
+standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
+state restored from Postgres: 13 queue(s), 45 job(s), 36 ledger entries, next event seq 173
+WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
+stripe webhook enabled: POST /webhooks/stripe provisions for product prod_Vv1006Q5ezbk8u
+HTTP 200
+{"received": true, "subscription": "sub_fake_1", "status": "active"}
+{"ok": true, "converted": true, "deposit": "evt_smoke_1", "queue": "q-58a0d2bdc9d00881fa67a4c5", "subscription": "sub_fake_1", "status": "active", "current_period_end": 1805184000}
+HTTP 200
+{"received": true, "duplicate": true}
+HTTP 200
+{"received": true, "subscription": "sub_fake_1", "status": "active"}
+HTTP 200
+{"received": true, "ignored": "unknown subscription"}
+== 53. recurring billing: payment_failed flags past_due; the queue keeps serving (grace) ==
+HTTP 200
+{"received": true, "subscription": "sub_fake_1", "status": "past_due"}
+NOTICE:  relation "standby_events" already exists, skipping
+NOTICE:  relation "standby_snapshots" already exists, skipping
+NOTICE:  relation "users" already exists, skipping
+NOTICE:  relation "oauth_identities" already exists, skipping
+NOTICE:  relation "sessions" already exists, skipping
+NOTICE:  relation "sessions_user_idx" already exists, skipping
+NOTICE:  relation "queue_members" already exists, skipping
+NOTICE:  relation "queue_members_user_idx" already exists, skipping
+standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
+state restored from Postgres: 13 queue(s), 45 job(s), 36 ledger entries, next event seq 176
+WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
+stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)
+{"queues": [{"id": "floor-std", "name": "floor-std", "model": "kimi-pro", "role": "owner", "status": "at floor", "priority_score": 0, "tokens_served_this_month": 9, "speed_now": {"tok_per_sec": 15, "mode": "floor"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "ed6a", "created_at": 1798850856, "revoked": false}], "plan": {"tier": "standard", "price_cents": 25000, "subscription": null}}, {"id": "portal-main", "name": "portal-main", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 7, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}, {"user_id": 3, "user": "Second User", "email": "second@example.com", "role": "viewer"}], "keys": [{"id": "1", "suffix": "96e6", "created_at": 1798850853, "revoked": true}], "plan": {"tier": "standard", "price_cents": 25000, "subscription": null}}, {"id": "portalq", "name": "portalq", "model": "deepseek-flash", "role": "owner", "status": "serving", "priority_score": 100, "tokens_served_this_month": 0, "speed_now": {"tok_per_sec": null, "mode": "burst"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "67bc", "created_at": 1798850834, "revoked": false}], "plan": {"tier": "standard", "price_cents": 25000, "subscription": null}}, {"id": "q-58a0d2bdc9d00881fa67a4c5", "name": "q-58a0d2bdc9d00881fa67a4c5", "model": "kimi-pro", "role": "owner", "status": "at floor", "priority_score": 0, "tokens_served_this_month": 9, "speed_now": {"tok_per_sec": 15, "mode": "floor"}, "concurrent_streams": {"cap": 4, "in_flight": 0}, "members": [{"user_id": 1, "user": "Dev One", "email": "dev@example.com", "role": "owner"}], "keys": [{"id": "1", "suffix": "703e", "created_at": 1798850832, "revoked": false}], "plan": {"tier": "founding", "price_cents": 20000, "subscription": {"id": "sub_fake_1", "status": "past_due", "next_renewal": 1805184000}}}]}
+== 54. recurring billing: subscription.deleted cancels and revokes the key ==
+NOTICE:  relation "standby_events" already exists, skipping
+NOTICE:  relation "standby_snapshots" already exists, skipping
+NOTICE:  relation "users" already exists, skipping
+NOTICE:  relation "oauth_identities" already exists, skipping
+NOTICE:  relation "sessions" already exists, skipping
+NOTICE:  relation "sessions_user_idx" already exists, skipping
+NOTICE:  relation "queue_members" already exists, skipping
+NOTICE:  relation "queue_members_user_idx" already exists, skipping
+standby gateway (Blood, async reactor) listening on 127.0.0.1:8795
+state restored from Postgres: 13 queue(s), 45 job(s), 36 ledger entries, next event seq 176
+WARN: provider routes are UNAUTHENTICATED (STANDBY_PROVIDER_SECRET is not set) — local dev only
+stripe webhook enabled: POST /webhooks/stripe provisions for product prod_Vv1006Q5ezbk8u
+HTTP 200
+{"received": true, "subscription": "sub_fake_1", "status": "canceled"}
+HTTP 200
+{"received": true, "duplicate": true}
+{"ok": true, "converted": true, "deposit": "evt_smoke_1", "queue": "q-58a0d2bdc9d00881fa67a4c5", "subscription": "sub_fake_1", "status": "canceled", "current_period_end": 1802592000}
 == smoke done: ALL ASSERTIONS PASSED ==
