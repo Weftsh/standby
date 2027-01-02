@@ -28,6 +28,29 @@ pub fn tier_net(tier: u64) -> f64 {
     NET_STANDARD
 }
 
+// ---------- recurring billing (Stripe; PRD §7, audit gap 15.5) ----------
+// The live Stripe catalog ids for the per-queue subscriptions and
+// the one-time $50-off coupon that applies a founding deposit to
+// month one (duration "once": it discounts the first invoice only).
+// The gateway holds NO Stripe API credential and never calls Stripe:
+// these ids are what the admin convert endpoint hands the operator
+// tool (tools/stripe_convert.py), which holds the secret key and
+// makes the calls. Boot-time env overrides live in main.blood
+// (STANDBY_STRIPE_PRICE_FOUNDING / _STANDARD / _COUPON_ID).
+pub const STRIPE_PRICE_FOUNDING: str = "price_1UtFqZLCbIzBqriMXar98jbT" // $200/mo on prod_Vv62COFS32zvvB
+pub const STRIPE_PRICE_STANDARD: str = "price_1UtFqdLCbIzBqriMZkSYSBpy" // $250/mo on prod_Vv62Q1K4CAGBir
+pub const STRIPE_COUPON_DEPOSIT: str = "standby-deposit-50" // $50.00 off, once
+
+// The per-queue subscription price in minor units, by tier — the
+// portal Plan row reads this. It is the product's price (the same
+// numbers the landing page publishes), not a budget figure.
+pub fn tier_price_cents(tier: u64) -> u64 {
+    if tier == TIER_FOUNDING {
+        return 20000
+    }
+    25000
+}
+
 pub fn tier_named(name: str) -> u64 {
     if name == "founding" {
         return TIER_FOUNDING

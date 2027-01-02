@@ -66,6 +66,8 @@ Source: `GET /portal/api/queues`. Empty state: a card reading
 | Tokens served this month | gateway-counted ledger sum for the current controller month (compact format: `7`, `12.3K`, `128.4M`) |
 | Speed now | burst mode: `~{fleet burst} tok/s · burst` (`—` when no telemetry); floor mode: `{floor} tok/s · at floor` (or `· maintenance rate`) |
 | Concurrent streams | the per-queue cap, plus `· {n} in flight` when jobs are running |
+| Plan | `plan.tier` + the tier's price (`Founding · $200/mo`, `Standard · $250/mo`) — the product price from the gateway's `plan` object, never a budget figure |
+| Subscription | `plan.subscription.status` verbatim from Stripe (`Active`, `Past_due`, …) plus `· renews {date}` from `plan.subscription.next_renewal` when known; `Not started` while the queue's deposit is unconverted (`plan.subscription` null) |
 
 Action: `New queue` — opens an inline form (name; slug rules:
 letters, digits, dash, underscore, 1–64 chars). Submitting calls

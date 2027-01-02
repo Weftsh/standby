@@ -189,6 +189,20 @@
         streams.appendChild(h("span", "of", " · " + q.concurrent_streams.in_flight + " in flight"));
       }
       stats.appendChild(stat("CONCURRENT STREAMS", streams));
+
+      if (q.plan) {
+        stats.appendChild(statText("PLAN",
+          cap(q.plan.tier) + " · $" + (q.plan.price_cents / 100).toFixed(0) + "/mo"));
+        var subText = "Not started";
+        if (q.plan.subscription) {
+          subText = cap(q.plan.subscription.status);
+          if (q.plan.subscription.next_renewal) {
+            subText += " · renews " +
+              new Date(q.plan.subscription.next_renewal * 1000).toLocaleDateString();
+          }
+        }
+        stats.appendChild(statText("SUBSCRIPTION", subText));
+      }
       card.appendChild(stats);
       list.appendChild(card);
     });

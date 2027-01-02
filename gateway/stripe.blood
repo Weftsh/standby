@@ -209,6 +209,54 @@ pub fn stripe_session_id(body: str) -> str {
     sx_json_str_from(body, at, "id")
 }
 
+// The checkout session's customer id ("cus_...", "" when the session
+// has none — a payment-mode link usually creates one per checkout).
+// Recurring conversion bills this customer; when it is absent the
+// operator tool falls back to the session's email. The quoted-key
+// search cannot match "customer_details" / "customer_email".
+pub fn stripe_session_customer(body: str) -> str {
+    sx_json_str(body, "customer")
+}
+
+// The subscription an invoice belongs to ("sub_...", "" when the
+// invoice is not subscription-backed): how invoice.paid /
+// invoice.payment_failed find the deposit that owns them.
+pub fn stripe_invoice_subscription(body: str) -> str {
+    sx_json_str(body, "subscription")
+}
+
+// The subscription's id on a customer.subscription.* event: the data
+// object IS the subscription, so this is the first "id" inside
+// "data" (the same read as the session id above).
+pub fn stripe_subscription_id(body: str) -> str {
+    stripe_session_id(body)
+}
+
+// The subscription's status, verbatim ("active", "past_due",
+// "canceled", ...). Only read for customer.subscription.* events —
+// the gateway stores it as-is and never invents statuses of its own.
+pub fn stripe_subscription_status(body: str) -> str {
+    sx_json_str(body, "status")
+}
+
+// The subscription's customer id on a customer.subscription.* event.
+pub fn stripe_subscription_customer(body: str) -> str {
+    sx_json_str(body, "customer")
+}
+
+// The current period end (unix seconds): the subscription object's
+// "current_period_end", falling back to an invoice's "period_end".
+// 0 when neither is present (state writes then keep the known
+// period). The quoted-key search cannot match "current_period_end"
+// when looking for "period_end" — the "_" before it is not a quote.
+pub fn stripe_period_end(body: str) -> u64 {
+    let cpe = sx_json_u64(body, "current_period_end")
+    if cpe > 0 {
+        return cpe
+    }
+    sx_json_u64(body, "period_end")
+}
+
 // Customer email, read from inside "customer_details" so some other
 // object's email field can never be picked up by mistake; falls back
 // to the session's top-level "customer_email".
@@ -434,4 +482,26 @@ test "stripe queue id: deterministic per event, distinct across events" {
     assert stripe_queue_id("evt_smoke_1") == stripe_queue_id("evt_smoke_1")
     assert stripe_queue_id("evt_smoke_1") != stripe_queue_id("evt_smoke_2")
     assert stripe_queue_id("evt_smoke_1").starts_with("q-")
+}
+
+test "stripe extraction: subscription lifecycle fields" {
+    // Recurring billing: the session's customer (conversion bills
+    // them), the invoice's subscription + period end, and the
+    // subscription object's own id / status / customer / period.
+    let session = "{\"id\":\"evt_1\",\"type\":\"checkout.session.completed\",\"data\":{\"object\":{\"id\":\"cs_1\",\"customer\":\"cus_1\",\"customer_details\":{\"email\":\"buyer@example.com\"},\"payment_intent\":\"pi_1\"}}}"
+    assert stripe_session_customer(session) == "cus_1"
+    assert stripe_session_customer("{\"id\":\"evt_2\",\"type\":\"ping\"}") == ""
+    let invoice = "{\"id\":\"evt_3\",\"type\":\"invoice.paid\",\"data\":{\"object\":{\"id\":\"in_1\",\"customer\":\"cus_1\",\"subscription\":\"sub_1\",\"period_end\":1802592000,\"status\":\"paid\"}}}"
+    assert stripe_invoice_subscription(invoice) == "sub_1"
+    assert stripe_period_end(invoice) == 1802592000
+    let updated = "{\"id\":\"evt_4\",\"type\":\"customer.subscription.updated\",\"data\":{\"object\":{\"id\":\"sub_1\",\"customer\":\"cus_1\",\"status\":\"past_due\",\"current_period_end\":1802592000}}}"
+    assert stripe_subscription_id(updated) == "sub_1"
+    assert stripe_subscription_status(updated) == "past_due"
+    assert stripe_subscription_customer(updated) == "cus_1"
+    assert stripe_period_end(updated) == 1802592000
+    // "period_end" must not be read out of "current_period_end" by
+    // prefix confusion, and an event with neither field reads 0
+    let bare = "{\"id\":\"evt_5\",\"type\":\"customer.subscription.deleted\",\"data\":{\"object\":{\"id\":\"sub_1\",\"status\":\"canceled\"}}}"
+    assert stripe_period_end(bare) == 0
+    assert stripe_invoice_subscription(bare) == ""
 }

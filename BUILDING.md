@@ -53,11 +53,14 @@ gateway/          the Standby gateway app (Blood)
   tools/
     stub_provider.py  canned provider for the smoke test (pull/stream/complete)
     stripe_fixture.py signed Stripe webhook events for the smoke test
+    stripe_convert.py operator tool: converts a deposit into a Stripe
+                      subscription (see "Recurring billing")
+    fake_stripe.py    fake Stripe API responder for the billing smoke
     mock_oauth.py     mock OAuth provider (GitHub/Google shapes) for smoke
-    smoke.sh          end-to-end smoke, phases 1-42: core lifecycle and
+    smoke.sh          end-to-end smoke, phases 1-48: core lifecycle and
                       crash recovery, Stripe provisioning, OAuth login,
                       portal serving, the hardening fixes, PRD fix
-                      pass 1, and the portal API
+                      pass 1, the portal API, and recurring billing
     smoke-evidence.log  captured output of the last smoke run
   check.sh          THE verify entry point (see below)
 portal/           customer portal pages (live shells over the Portal API)
@@ -297,7 +300,19 @@ gateway/check.sh
    isolation; a viewer membership inserted in SQL surviving a
    restart, the viewer's revoke refused (403), the owner's revoke
    killing the key; session revocation scoped to the owner; and the
-   served pages carrying no sample data.
+   served pages carrying no sample data. Phases 43-48, recurring
+   billing: the admin convert endpoint is token-guarded, 404s an
+   unknown deposit, and returns the exact subscription parameters
+   (founding price id, deposit-credit coupon, the customer recorded
+   from the checkout session); the operator tool converts against a
+   fake Stripe API — exactly one subscription create across two
+   runs, coupon attached, result posted back and readable through
+   the gateway; the portal Plan row shows founding / 20000 cents /
+   active / the recorded renewal; invoice.paid advances the period
+   (redelivery deduped, unknown subscription ignored);
+   invoice.payment_failed flags past_due in the portal while the
+   key keeps serving (grace); customer.subscription.deleted cancels
+   and revokes the key.
 
 Prerequisite: the Blood toolchain (`~/.blood/bin/blood`, v0.0.29) and
 python3 for the stub provider. Postgres is handled by step 1. No other
@@ -319,6 +334,10 @@ per virtual controller hour), `STANDBY_RATIO` (0.55 blended cost ratio),
 (unset = admin surface disabled), `STANDBY_SNAPSHOT_EVERY` (128 events),
 `STANDBY_STRIPE_WEBHOOK_SECRET` (unset = webhook route disabled),
 `STANDBY_STRIPE_DEPOSIT_PRODUCT` (the live deposit product id),
+`STANDBY_STRIPE_PRICE_FOUNDING` / `STANDBY_STRIPE_PRICE_STANDARD` /
+`STANDBY_STRIPE_COUPON_ID` (the recurring-billing parameters the
+admin convert endpoint hands to the operator tool; defaults are the
+live ids in `config.blood`),
 `STANDBY_DATA_DIR` (`./data`, operator outbox),
 `STANDBY_PROVIDER_SECRET` (unset = `/internal/*` provider routes are
 unauthenticated, local dev only; when set, every provider route
@@ -387,8 +406,11 @@ The route exists only when `STANDBY_STRIPE_WEBHOOK_SECRET` is set
   and the queue + deposit record + seen-marker are written as ONE
   durable deposit event in the Postgres event store — so Stripe's
   at-least-once redelivery dedupes even across a `kill -9` restart
-  (smoke phases 16-19). Other event types are acknowledged (200) and
-  ignored; other products are ignored.
+  (smoke phases 16-19). The session's customer id is recorded on the
+  deposit too — recurring conversion bills that customer (next
+  section). Subscription lifecycle events (`invoice.*`,
+  `customer.subscription.*`) are handled there; any other event type
+  is acknowledged (200) and ignored, as are other products.
 - On `charge.refunded` for a recorded deposit's payment intent, the
   deposit is marked refunded and the provisioned queue's key is
   REVOKED (a refunded buyer keeps no live queue), as one durable
@@ -406,6 +428,114 @@ The route exists only when `STANDBY_STRIPE_WEBHOOK_SECRET` is set
 Still stubbed on this path: registering the webhook endpoint with
 Stripe against a public URL, and email delivery replacing the
 outbox.
+
+## Recurring billing
+
+The deposit is one-time; the queue it provisions is a subscription.
+This closes PRD-conformance row 15.5 (audit launch-blocker #5).
+
+**Stripe objects (live, Weft account).** Created once, as catalog
+objects (no charges):
+
+| Object | ID | Terms |
+|---|---|---|
+| Product — Standby — Queue (Founding) | `prod_Vv62COFS32zvvB` | metadata `{project: standby, tier: founding}` |
+| Price — founding | `price_1UtFqZLCbIzBqriMXar98jbT` | $200.00 USD, recurring monthly |
+| Product — Standby — Queue (Standard) | `prod_Vv62Q1K4CAGBir` | metadata `{project: standby, tier: standard}` |
+| Price — standard | `price_1UtFqdLCbIzBqriMZkSYSBpy` | $250.00 USD, recurring monthly |
+| Coupon — `standby-deposit-50` | `standby-deposit-50` | $50.00 off, duration once — the deposit credit |
+
+The ids also live in `gateway/config.blood` (`STRIPE_PRICE_FOUNDING`,
+`STRIPE_PRICE_STANDARD`, `STRIPE_COUPON_DEPOSIT`) and can be
+overridden at boot with `STANDBY_STRIPE_PRICE_FOUNDING`,
+`STANDBY_STRIPE_PRICE_STANDARD`, `STANDBY_STRIPE_COUPON_ID`. No
+tax code is set on the products — the same no-tax choice Lundin made
+for the deposit link.
+
+**Conversion: the operator-tool seam.** The gateway holds NO Stripe
+API credential — it verifies webhook signatures with the webhook
+secret and never calls Stripe. Conversion is therefore two halves:
+
+1. `POST /admin/deposits/{id}/convert` (admin token; `{id}` is the
+   deposit's Stripe event id or its queue id) marks the deposit
+   conversion-requested — a durable `subreq` event — and returns the
+   exact subscription parameters: the recorded customer id (from the
+   checkout session) and email, the tier-matching price id, and the
+   deposit-credit coupon. If the deposit already has a subscription,
+   it returns that instead: converting twice never creates a second
+   subscription.
+2. `tools/stripe_convert.py` — run by the operator, reading
+   `STANDBY_STRIPE_SECRET_KEY` from the environment (never logged,
+   never stored) — resolves the customer (recorded customer →
+   checkout-session lookup → search by email → create), scans the
+   customer's subscriptions for one already tagged
+   `metadata[standby_deposit]` (a second idempotency guard, in case
+   a run died between creating and posting back), creates the
+   subscription on the tier price with the $50 coupon applied to
+   the first invoice, and posts the result to
+   `POST /admin/deposits/{id}/subscription`, which records
+   subscription id, status and current period end on the deposit as
+   a durable `substate` event. A post-back naming a different
+   subscription than the one recorded is a 409.
+
+The $50 deposit is applied to month one as the one-time coupon
+above (a subscription discount on the first invoice) — the
+mechanism Stripe supports cleanly for "deposit counts toward the
+first month," preferable to a customer balance credit because it is
+visible on the invoice the customer sees.
+
+**Lifecycle webhooks.** All handled by `POST /webhooks/stripe`,
+idempotent through the same seen-event store as deposits; state
+changes are durable `substate` events:
+
+| Event | Effect |
+|---|---|
+| `invoice.paid` | status → `active`; current period end advances from the invoice's `period_end`; the queue keeps serving |
+| `invoice.payment_failed` | status → `past_due` — FLAG ONLY (see grace policy); nothing is revoked |
+| `customer.subscription.updated` | status + period end synced verbatim from the subscription object |
+| `customer.subscription.deleted` | status → `canceled` AND the queue's key is revoked (the same rule as a refund: a cancelled subscription keeps no live queue) |
+
+An event for a subscription the gateway does not know is
+acknowledged (200) and ignored UNLOGGED — not joined to the seen
+set — so one that merely beat the operator tool's post-back can
+still match when Stripe redelivers it.
+
+**Grace policy.** `past_due` never cuts service in this build: the
+queue keeps serving while Stripe's own retry schedule (Smart
+Retries) works the failed payment, and recovery arrives as
+`invoice.paid` (status returns to `active`). The terminal event is
+`customer.subscription.deleted` — which Stripe sends when retries
+are exhausted and the subscription is cancelled per the account's
+billing settings — and only that revokes. The portal shows
+`past_due` from the moment the failure lands, so the state is
+visible to the customer and the operator throughout the grace
+window; there is no separate dunning surface yet.
+
+**Portal.** `GET /portal/api/queues` carries an additive `plan`
+object per queue: `{tier, price_cents, subscription}` where
+`subscription` is `{id, status, next_renewal}` from the deposit
+record, or null before conversion. The dashboard renders it as the
+Plan and Subscription stats on each queue card. `price_cents` is
+the product price ($200/$250) — a customer-facing price, not a
+budget figure; no budget dollars appear in the portal, per the
+standing customer-language rule.
+
+**Checks.** Unit tests pin the store-level lifecycle (convert once,
+unknown subscription ignored + unlogged, redelivery no-op, grace,
+delete-revokes, full event replay) and the snapshot round-trip of
+the subscription fields. Smoke phases 43-48 run the whole path over
+HTTP against a fake Stripe API (`tools/fake_stripe.py`) — no live
+charges anywhere in the checks.
+
+**What a real first conversion still needs.** An operator run of
+`tools/stripe_convert.py` with the live `STANDBY_STRIPE_SECRET_KEY`,
+and a customer with a reusable payment method on file in Stripe:
+the $50 deposit was collected through a payment-mode Payment Link,
+which does not by itself guarantee a saved card for subscription
+billing, so a real first subscription may start `incomplete` until
+the customer adds a card (Stripe Checkout / the customer portal
+handles that). The gateway records whatever status Stripe returns,
+verbatim.
 
 ## OAuth portal login (milestone 3)
 

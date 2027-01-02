@@ -19,7 +19,15 @@ Variants for the negative cases:
 With --type charge.refunded the data object is a CHARGE instead of a
 checkout session: --charge-id sets its id and --payment-intent the
 payment intent it refunds (the field the gateway matches deposits by).
-Checkout sessions carry --payment-intent too (default pi_smoke_1).
+Checkout sessions carry --payment-intent too (default pi_smoke_1) and
+--customer (default cus_smoke_1) — the customer conversion bills.
+
+Subscription lifecycle types (recurring billing):
+  invoice.paid / invoice.payment_failed — the data object is an
+    INVOICE carrying --subscription, --customer and --period-end.
+  customer.subscription.updated / .deleted — the data object is the
+    SUBSCRIPTION itself: --subscription is its id, --sub-status its
+    status, --period-end its current_period_end.
 
 Prints "HTTP <status>" followed by the response body. Local fixtures
 only — this tool never talks to Stripe.
@@ -35,6 +43,47 @@ import urllib.error
 
 
 def build_event(args):
+    if args.type in ("invoice.paid", "invoice.payment_failed"):
+        invoice = {
+            "id": args.invoice_id,
+            "object": "invoice",
+            "customer": args.customer,
+            "subscription": args.subscription,
+            "period_start": args.period_end - 2592000,
+            "period_end": args.period_end,
+            "status": "paid" if args.type == "invoice.paid" else "open",
+            "amount_paid": 20000 if args.type == "invoice.paid" else 0,
+            "currency": args.currency,
+        }
+        return {
+            "id": args.event_id,
+            "object": "event",
+            "api_version": "2024-06-20",
+            "created": int(time.time()),
+            "type": args.type,
+            "livemode": False,
+            "data": {"object": invoice},
+        }
+    if args.type in ("customer.subscription.updated",
+                     "customer.subscription.deleted"):
+        subscription = {
+            "id": args.subscription,
+            "object": "subscription",
+            "customer": args.customer,
+            "status": args.sub_status,
+            "current_period_start": args.period_end - 2592000,
+            "current_period_end": args.period_end,
+            "currency": args.currency,
+        }
+        return {
+            "id": args.event_id,
+            "object": "event",
+            "api_version": "2024-06-20",
+            "created": int(time.time()),
+            "type": args.type,
+            "livemode": False,
+            "data": {"object": subscription},
+        }
     if args.type == "charge.refunded":
         charge = {
             "id": args.charge_id,
@@ -60,6 +109,7 @@ def build_event(args):
         "object": "checkout.session",
         "amount_total": args.amount,
         "currency": args.currency,
+        "customer": args.customer,
         "customer_details": {"email": args.email, "name": "Smoke Buyer"},
         "payment_status": "paid",
         "payment_intent": args.payment_intent,
@@ -119,6 +169,11 @@ def main():
     p.add_argument("--session-id", default="cs_test_smoke_1")
     p.add_argument("--charge-id", default="ch_smoke_1")
     p.add_argument("--payment-intent", default="pi_smoke_1")
+    p.add_argument("--customer", default="cus_smoke_1")
+    p.add_argument("--subscription", default="sub_smoke_1")
+    p.add_argument("--invoice-id", default="in_smoke_1")
+    p.add_argument("--period-end", type=int, default=1802592000)
+    p.add_argument("--sub-status", default="active")
     p.add_argument("--type", default="checkout.session.completed")
     p.add_argument("--product", default="prod_Vv1006Q5ezbk8u")
     p.add_argument("--email", default="buyer@example.com")

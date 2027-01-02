@@ -111,6 +111,10 @@ pub struct Deposit {
     answers: str, // raw JSON of the session's custom_fields, "" if none
     payment_intent: str, // the session's payment_intent (pi_...): how a later charge.refunded finds this deposit
     refunded: bool, // a charge.refunded for this deposit landed: queue key revoked, deposit closed
+    customer_id: str, // the checkout session's customer (cus_...): who the subscription is created for ("" = pre-billing deposit)
+    sub_id: str, // Stripe subscription id (sub_...), "" until the deposit is converted
+    sub_status: str, // "" = not converted; "requested" = conversion asked for, operator tool has not posted back; otherwise the Stripe subscription status, verbatim (active / past_due / canceled / ...)
+    sub_period_end: u64, // the subscription's current period end, unix seconds (0 = unknown)
 }
 
 // ---------- providers ----------
@@ -658,6 +662,99 @@ pub fn store_record_refund(mut s: Store, event_id: str, payment_intent: str) -> 
         }
     }
     ""
+}
+
+// ---------- subscription state (recurring billing, audit gap 15.5) ----------
+
+// Find a deposit by its identity: the Stripe event id that recorded
+// it, or the queue it provisioned (the two handles an operator — or
+// the portal — would use). MAX when there is no such deposit.
+pub fn store_deposit_index(s: Store, key: str) -> u64 {
+    if key.len() == 0 {
+        return std.u64.MAX
+    }
+    for di in 0..s.deposits.len() {
+        if s.deposits[di].event_id == key || s.deposits[di].queue_id == key {
+            return di
+        }
+    }
+    std.u64.MAX
+}
+
+// Find the deposit that owns a Stripe subscription. MAX when the
+// subscription is not one of ours (yet) — lifecycle webhooks for an
+// unknown subscription are ignored, unlogged, so one that beat the
+// conversion post-back can still match on redelivery.
+pub fn store_deposit_by_sub(s: Store, sub_id: str) -> u64 {
+    if sub_id.len() == 0 {
+        return std.u64.MAX
+    }
+    for di in 0..s.deposits.len() {
+        if s.deposits[di].sub_id == sub_id {
+            return di
+        }
+    }
+    std.u64.MAX
+}
+
+// Mark a deposit's conversion requested (the admin convert endpoint).
+// Only the first request changes anything — a deposit that already
+// has a subscription, or is already requested, is left untouched and
+// the caller persists nothing. Returns true when the state changed.
+pub fn store_mark_conversion_requested(mut s: Store, di: u64) -> bool {
+    if di == std.u64.MAX || s.deposits[di].sub_id.len() > 0 || s.deposits[di].sub_status == "requested" {
+        return false
+    }
+    s.deposits[di].sub_status = "requested"
+    true
+}
+
+// Apply subscription state to a deposit: the single mutation behind
+// the operator tool's post-back and every subscription lifecycle
+// webhook. Empty / zero fields mean "not reported" and never erase a
+// known value. `revoke` (the subscription was deleted) also revokes
+// the provisioned queue's key — a cancelled subscription must not
+// leave a live queue behind, the same rule as refunds (15.4).
+pub fn store_apply_sub_state(mut s: Store, di: u64, sub_id: str, status: str, period_end: u64, customer_id: str, revoke: bool) {
+    if di == std.u64.MAX {
+        return
+    }
+    if sub_id.len() > 0 {
+        s.deposits[di].sub_id = sub_id.clone()
+    }
+    if status.len() > 0 {
+        s.deposits[di].sub_status = status.clone()
+    }
+    if period_end > 0 {
+        s.deposits[di].sub_period_end = period_end
+    }
+    if customer_id.len() > 0 {
+        s.deposits[di].customer_id = customer_id.clone()
+    }
+    if revoke {
+        let qid = s.deposits[di].queue_id.clone()
+        let _ = store_revoke_queue(mut s, qid)
+    }
+}
+
+// Record one subscription lifecycle webhook (invoice.paid,
+// invoice.payment_failed, customer.subscription.updated / deleted):
+// resolve the deposit by subscription id, apply the state, and join
+// the event to the seen set so a redelivery is a no-op. Returns the
+// deposit index, or MAX when the event was already seen or the
+// subscription is unknown — in both cases the caller persists
+// nothing (an unmatched event stays matchable on redelivery).
+pub fn store_record_sub_event(mut s: Store, event_id: str, sub_id: str, status: str, period_end: u64, customer_id: str, revoke: bool) -> u64 {
+    if store_stripe_seen(s, event_id) {
+        return std.u64.MAX
+    }
+    let di = store_deposit_by_sub(s, sub_id)
+    if di == std.u64.MAX {
+        return std.u64.MAX
+    }
+    store_apply_sub_state(mut s, di, sub_id, status, period_end, customer_id, revoke)
+    s.stripe_events.push(event_id.clone())
+    di
 }
 
 // ---------- persistence replay & recovery (milestone 2) ----------

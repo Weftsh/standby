@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Standby smoke test (milestones 1+2+2.5+3 + PRD fix pass 1 + portal wiring,
-# unified, 42 phases): provision -> queue -> pull ->
+# Standby smoke test (milestones 1+2+2.5+3 + PRD fix pass 1 + portal wiring
+# + recurring billing, unified, 48 phases): provision -> queue -> pull ->
 # stream -> ledger, then kill -9 and prove restart recovery — all
 # against a real Postgres database (standby_smoke, dropped and
 # recreated fresh below; the gateway has no other store).
@@ -171,9 +171,11 @@ kill_server() { # hard kill: recovery must not depend on graceful shutdown
   wait "$SERVER_PID" 2>/dev/null || true
   sleep 0.3
 }
+FAKE_PID=""
 cleanup() {
   [ -n "$SERVER_PID" ] && { kill "$SERVER_PID" 2>/dev/null || /bin/kill "$SERVER_PID" 2>/dev/null || true; }
   [ -n "$MOCK_PID" ] && { kill "$MOCK_PID" 2>/dev/null || /bin/kill "$MOCK_PID" 2>/dev/null || true; }
+  [ -n "$FAKE_PID" ] && { kill "$FAKE_PID" 2>/dev/null || /bin/kill "$FAKE_PID" 2>/dev/null || true; }
 }
 trap cleanup EXIT
 
@@ -956,5 +958,130 @@ BODY=$(curl -s "$BASE/portal/portal.js")
 assert_contains "$BODY" "/portal/api/queues" "portal.js reads the queues API"
 assert_contains "$BODY" "/portal/api/status" "portal.js reads the status API"
 rm -f "$JAR6" "$JAR7" "$JAR8"
+
+say "== 43. recurring billing: convert endpoint — admin-only, exact parameters, repeat-safe =="
+kill_server
+start_server_wh ""
+CODE=$(http_code -X POST "$BASE/admin/deposits/evt_smoke_1/convert" -H "Content-Type: application/json" -d '{}')
+expect_code 401 "$CODE" "convert without the admin token"
+CODE=$(http_code -X POST "$BASE/admin/deposits/evt_nope/convert" -H "$ADMIN" -H "Content-Type: application/json" -d '{}')
+expect_code 404 "$CODE" "convert of an unknown deposit"
+OUT=$(curl -s -X POST "$BASE/admin/deposits/evt_smoke_1/convert" -H "$ADMIN" -H "Content-Type: application/json" -d '{}'); say "$OUT"
+assert_contains "$OUT" '"converted": false' "first convert: not yet converted"
+assert_contains "$OUT" '"conversion_requested": true' "first convert marks the request"
+assert_contains "$OUT" '"price": "price_1UtFqZLCbIzBqriMXar98jbT"' "convert returns the FOUNDING price id (config.blood)"
+assert_contains "$OUT" '"coupon": "standby-deposit-50"' "convert returns the deposit-credit coupon"
+assert_contains "$OUT" '"customer": "cus_smoke_1"' "convert returns the customer recorded from the checkout session"
+assert_contains "$OUT" '"email": "buyer@example.com"' "convert returns the deposit email"
+assert_contains "$OUT" '"amount_cents": 20000' "convert returns the founding price in cents"
+OUT=$(curl -s -X POST "$BASE/admin/deposits/evt_smoke_1/convert" -H "$ADMIN" -H "Content-Type: application/json" -d '{}'); say "$OUT"
+assert_contains "$OUT" '"converted": false' "repeat convert before the tool runs: still unconverted, no error, no state change"
+
+say "== 44. recurring billing: the operator tool converts against a fake Stripe, exactly once =="
+FAKE_PORT=18222
+FAKE_BASE=http://127.0.0.1:$FAKE_PORT
+python3 tools/fake_stripe.py $FAKE_PORT >>"$LOG" 2>&1 &
+FAKE_PID=$!
+FAKE_READY=""
+for i in $(seq 1 50); do
+  if curl -s --max-time 2 "$FAKE_BASE/__state" >/dev/null 2>&1; then FAKE_READY=1; break; fi
+  sleep 0.2
+done
+[ -n "$FAKE_READY" ] || fail "fake stripe did not come up on $FAKE_BASE"
+OUT=$(STANDBY_ADMIN_TOKEN=smoke-admin-token STANDBY_STRIPE_SECRET_KEY=sk_test_fake STANDBY_STRIPE_API_BASE=$FAKE_BASE \
+  python3 tools/stripe_convert.py --gateway "$BASE" --deposit evt_smoke_1); say "$OUT"
+assert_contains "$OUT" '"ok": true' "operator tool conversion succeeds"
+assert_contains "$OUT" '"subscription": "sub_fake_1"' "tool created the fake subscription"
+assert_contains "$OUT" '"status": "active"' "subscription recorded active"
+assert_contains "$OUT" '"customer": "cus_smoke_1"' "tool billed the customer recorded on the deposit"
+STATE=$(curl -s "$FAKE_BASE/__state"); say "$STATE"
+CREATES=$(printf '%s' "$STATE" | json_field "['creates']")
+[ "$CREATES" = "1" ] || fail "fake stripe recorded $CREATES subscription creates, expected exactly 1"
+assert_contains "$STATE" '"standby_deposit": "evt_smoke_1"' "subscription is tagged with the deposit id"
+assert_contains "$STATE" '"coupon": "standby-deposit-50"' "the deposit-credit coupon rides the subscription (month one is $50 off)"
+OUT=$(curl -s -X POST "$BASE/admin/deposits/evt_smoke_1/convert" -H "$ADMIN" -H "Content-Type: application/json" -d '{}'); say "$OUT"
+assert_contains "$OUT" '"converted": true' "gateway reports the deposit converted after the post-back"
+assert_contains "$OUT" '"subscription": "sub_fake_1"' "gateway recorded the subscription id"
+assert_contains "$OUT" '"current_period_end": 1802592000' "gateway recorded the period end"
+OUT=$(STANDBY_ADMIN_TOKEN=smoke-admin-token STANDBY_STRIPE_SECRET_KEY=sk_test_fake STANDBY_STRIPE_API_BASE=$FAKE_BASE \
+  python3 tools/stripe_convert.py --gateway "$BASE" --deposit evt_smoke_1); say "$OUT"
+assert_contains "$OUT" '"already_converted": true' "second tool run short-circuits at the gateway"
+STATE=$(curl -s "$FAKE_BASE/__state")
+CREATES=$(printf '%s' "$STATE" | json_field "['creates']")
+[ "$CREATES" = "1" ] || fail "second conversion created another subscription (creates=$CREATES) — conversion must be idempotent"
+CODE=$(http_code -X POST "$BASE/admin/deposits/evt_smoke_1/subscription" -H "$ADMIN" -H "Content-Type: application/json" -d '{"subscription": "sub_other_9", "status": "active", "current_period_end": 1, "customer": "cus_smoke_1"}')
+expect_code 409 "$CODE" "a post-back naming a DIFFERENT subscription is refused"
+
+say "== 45. recurring billing: the portal Plan row shows tier, price, status, renewal =="
+psql_smoke -q -c "INSERT INTO queue_members (queue_id, user_id, role) VALUES ('$WQ', $UID1, 'owner')" || fail "could not insert the deposit-queue membership fixture"
+kill_server
+start_server ""
+set_persona '{"provider": "github", "subject": "424242", "email": "dev@example.com", "email_verified": true, "name": "Dev One"}'
+JAR9=$(mktemp)
+ME=$(oauth_login_flow "$JAR9" github); say "$ME"
+QUEUES=$(curl -s -b "$JAR9" "$BASE/portal/api/queues"); say "$QUEUES"
+PLAN=$(printf '%s' "$QUEUES" | python3 -c "import sys,json; d=json.load(sys.stdin); print(json.dumps([q['plan'] for q in d['queues'] if q['id']=='$WQ'][0]))")
+say "$PLAN"
+assert_contains "$PLAN" '"tier": "founding"' "plan tier is founding"
+assert_contains "$PLAN" '"price_cents": 20000' "plan price is the founding 20000 cents"
+assert_contains "$PLAN" '"status": "active"' "plan subscription status is active"
+assert_contains "$PLAN" '"next_renewal": 1802592000' "plan next renewal is the recorded period end"
+
+say "== 46. recurring billing: invoice.paid advances the period; updated syncs; redelivery dedupes =="
+kill_server
+start_server_wh ""
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" \
+  --type invoice.paid --event-id evt_smoke_20 --subscription sub_fake_1 --customer cus_smoke_1 --period-end 1805184000)
+say "$OUT"
+assert_contains "$OUT" "HTTP 200" "invoice.paid accepted"
+assert_contains "$OUT" '"subscription": "sub_fake_1"' "invoice.paid matched the deposit's subscription"
+OUT=$(curl -s -X POST "$BASE/admin/deposits/evt_smoke_1/convert" -H "$ADMIN" -H "Content-Type: application/json" -d '{}'); say "$OUT"
+assert_contains "$OUT" '"current_period_end": 1805184000' "invoice.paid advanced the recorded period end"
+assert_contains "$OUT" '"status": "active"' "invoice.paid keeps the subscription active"
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" \
+  --type invoice.paid --event-id evt_smoke_20 --subscription sub_fake_1 --customer cus_smoke_1 --period-end 1805184000)
+say "$OUT"
+assert_contains "$OUT" '"duplicate": true' "invoice.paid redelivery is a seen-duplicate no-op"
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" \
+  --type customer.subscription.updated --event-id evt_smoke_21 --subscription sub_fake_1 --sub-status active --period-end 1805184000)
+say "$OUT"
+assert_contains "$OUT" '"status": "active"' "subscription.updated syncs the status verbatim"
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" \
+  --type invoice.paid --event-id evt_smoke_22 --subscription sub_unknown_9 --period-end 1805184000)
+say "$OUT"
+assert_contains "$OUT" '"ignored": "unknown subscription"' "an event for an unknown subscription is acknowledged and ignored"
+
+say "== 47. recurring billing: payment_failed flags past_due; the queue keeps serving (grace) =="
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" \
+  --type invoice.payment_failed --event-id evt_smoke_23 --subscription sub_fake_1 --customer cus_smoke_1 --period-end 1805184000)
+say "$OUT"
+assert_contains "$OUT" '"status": "past_due"' "payment_failed recorded past_due"
+CODE=$(http_code "$BASE/v1/queue/status" -H "Authorization: Bearer $OKEY")
+expect_code 200 "$CODE" "past_due queue key still serves during the grace window (flag only, no cutoff)"
+kill_server
+start_server ""
+QUEUES=$(curl -s -b "$JAR9" "$BASE/portal/api/queues"); say "$QUEUES"
+assert_contains "$QUEUES" '"status": "past_due"' "portal plan shows past_due after the restart (state is durable)"
+
+say "== 48. recurring billing: subscription.deleted cancels and revokes the key =="
+kill_server
+start_server_wh ""
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" \
+  --type customer.subscription.deleted --event-id evt_smoke_24 --subscription sub_fake_1 --sub-status canceled)
+say "$OUT"
+assert_contains "$OUT" '"status": "canceled"' "deletion recorded as canceled"
+CODE=$(http_code "$BASE/v1/queue/status" -H "Authorization: Bearer $OKEY")
+expect_code 401 "$CODE" "cancelled subscription's queue key is revoked"
+OUT=$(python3 tools/stripe_fixture.py --url "$BASE/webhooks/stripe" --secret "$WH_SECRET" \
+  --type customer.subscription.deleted --event-id evt_smoke_24 --subscription sub_fake_1 --sub-status canceled)
+say "$OUT"
+assert_contains "$OUT" '"duplicate": true' "deletion redelivery is a seen-duplicate no-op"
+CODE=$(http_code "$BASE/v1/queue/status" -H "Authorization: Bearer $OKEY")
+expect_code 401 "$CODE" "key stays revoked after the deletion redelivery"
+OUT=$(curl -s -X POST "$BASE/admin/deposits/evt_smoke_1/convert" -H "$ADMIN" -H "Content-Type: application/json" -d '{}'); say "$OUT"
+assert_contains "$OUT" '"status": "canceled"' "the deposit record shows the cancellation"
+kill "$FAKE_PID" 2>/dev/null || true
+FAKE_PID=""
+rm -f "$JAR9"
 
 say "== smoke done: ALL ASSERTIONS PASSED =="

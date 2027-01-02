@@ -130,6 +130,12 @@ fn user_email(s: Store, user_id: u64) -> str {
 //               is live
 //   keys      — the queue's ONE key (the store's key model): id "1",
 //               display suffix + creation time, never the key or hash
+//   plan      — the queue's billing plan (recurring billing): tier
+//               name + the tier's price in cents (the PRODUCT price,
+//               shown to the customer — never a budget figure), and
+//               the subscription recorded on the queue's deposit:
+//               {status, next_renewal} or null when the deposit has
+//               not been converted (or the queue has no deposit)
 fn portal_queue_json(s: Store, qi: u64, role: str, now_ns: u64) -> str {
     let q = s.queues[qi]
     let model = store_queue_model(s, q.id)
@@ -171,7 +177,21 @@ fn portal_queue_json(s: Store, qi: u64, role: str, now_ns: u64) -> str {
         out.push_str("null")
     }
     let rev = if q.revoked { "true" } else { "false" }
-    out.push_str(", \"revoked\": ${rev}}]}")
+    out.push_str(", \"revoked\": ${rev}}], \"plan\": {\"tier\": \"${tier_name(q.tier)}\", \"price_cents\": ${tier_price_cents(q.tier)}, \"subscription\": ")
+    let di = store_deposit_index(s, q.id)
+    if di == std.u64.MAX || s.deposits[di].sub_id.len() == 0 {
+        out.push_str("null")
+    } else {
+        let d = s.deposits[di]
+        out.push_str("{\"id\": \"${json_escape(d.sub_id)}\", \"status\": \"${json_escape(d.sub_status)}\", \"next_renewal\": ")
+        if d.sub_period_end > 0 {
+            out.push_str("${d.sub_period_end}")
+        } else {
+            out.push_str("null")
+        }
+        out.push_str("}")
+    }
+    out.push_str("}}")
     out.to_str() ?? "{}"
 }
 
