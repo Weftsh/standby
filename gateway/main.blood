@@ -1308,7 +1308,7 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
                 let qi2 = store_queue_index(s.gw, dep_queue)
                 let tier = if qi2 == std.u64.MAX { TIER_FOUNDING } else { s.gw.queues[qi2].tier }
                 let price = if tier == TIER_STANDARD { s.stripe_price_standard.clone() } else { s.stripe_price_founding.clone() }
-                respond(mut c, "200 OK", "{\"ok\": true, \"converted\": false, \"conversion_requested\": true, \"deposit\": \"${json_escape(dep_event)}\", \"queue\": \"${json_escape(dep_queue)}\", \"email\": \"${json_escape(dep_email)}\", \"customer\": \"${json_escape(dep_customer)}\", \"session\": \"${json_escape(dep_session)}\", \"tier\": \"${tier}\", \"price\": \"${json_escape(price)}\", \"coupon\": \"${json_escape(s.stripe_coupon)}\", \"amount_cents\": ${tier_price_cents(tier)}}")
+                respond(mut c, "200 OK", "{\"ok\": true, \"converted\": false, \"conversion_requested\": true, \"deposit\": \"${json_escape(dep_event)}\", \"queue\": \"${json_escape(dep_queue)}\", \"email\": \"${json_escape(dep_email)}\", \"customer\": \"${json_escape(dep_customer)}\", \"session\": \"${json_escape(dep_session)}\", \"tier\": \"${tier_name(tier)}\", \"price\": \"${json_escape(price)}\", \"coupon\": \"${json_escape(s.stripe_coupon)}\", \"amount_cents\": ${tier_price_cents(tier)}}")
                 return
             }
             respond_error(mut c, "404 Not Found", "unknown deposit action")
