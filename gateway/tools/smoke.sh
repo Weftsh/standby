@@ -166,6 +166,31 @@ start_server_fastlease() { # start_server, with a 3s provider job lease (phases 
   [ -n "$ready" ] || fail "server (fast-lease variant) did not come up on $BASE"
 }
 
+start_server_canary() { # start_server, with the canary prober on a 1s cadence (phases 44-48)
+  STANDBY_PORT=$PORT STANDBY_HOLD_SECS=3 STANDBY_KEEPALIVE_SECS=1 \
+    STANDBY_TICK_SECS=3600 STANDBY_DATABASE_URL="$SMOKE_URL" \
+    STANDBY_ADMIN_TOKEN=smoke-admin-token STANDBY_CANARY_INTERVAL_SECS=1 \
+    ./standby_gateway >>"$LOG" 2>&1 &
+  SERVER_PID=$!
+  local ready=""
+  for i in $(seq 1 50); do
+    if curl -s --max-time 2 "$BASE/health" >/dev/null 2>&1; then ready=1; break; fi
+    sleep 0.2
+  done
+  [ -n "$ready" ] || fail "server (canary variant) did not come up on $BASE"
+}
+
+trust_field() { # provider model field -> the field's value from /internal/metrics, or NONE
+  curl -s "$BASE/internal/metrics" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+for t in d.get('trust', []):
+    if t['provider'] == '$1' and t['model'] == '$2':
+        print(t['$3']); break
+else:
+    print('NONE')"
+}
+
 kill_server() { # hard kill: recovery must not depend on graceful shutdown
   /bin/kill -9 "$SERVER_PID" 2>/dev/null || kill -9 "$SERVER_PID" 2>/dev/null || true
   wait "$SERVER_PID" 2>/dev/null || true
