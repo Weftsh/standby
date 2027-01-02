@@ -1,5 +1,9 @@
 # standby
 
+> **Project discontinued — January 2, 2027.**
+>
+> Standby was killed before launch because of GPU hosting costs. The launch model, DeepSeek V4.1 Flash, is a 763B-parameter MoE with ~475 GiB of weights: serving it takes 8× H100-class GPUs, which price out at roughly **$25,400/month** on-demand (DigitalOcean) — a ~$25K/month fixed risk before the first customer. At the planned pricing ($200–250 per queue/month), covering the GPU bill alone would have required ~105–131 paying queues on day one. The gateway software below is complete and verified; the supply economics were not. The code remains here for reference.
+
 Standby — unlimited background inference for coding agents, flat rate per work queue.
 
 This repo holds the public landing page for [onstandby.dev](https://onstandby.dev), deployed with [Weft](https://weft.sh).
