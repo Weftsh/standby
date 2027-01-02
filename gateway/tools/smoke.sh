@@ -996,7 +996,7 @@ say "== 43. global floor: a founding queue's portal floor matches the standard f
 # 720h at kimi-pro's $9/M list) — under the old per-queue derivation
 # the founding queue showed 12 (its own smaller B at the same price).
 # The hero-model figure (91) is pinned by the status ticket below.
-psql_smoke -q -c "INSERT INTO queue_members (queue_id, user_id, role) VALUES ('$WQ', $UID1, 'owner')" || fail "could not insert the deposit-queue membership fixture"
+psql_smoke -q -c "INSERT INTO queue_members (queue_id, user_id, role) VALUES ('$WQ', $UID1, 'owner') ON CONFLICT DO NOTHING" || fail "could not insert the deposit-queue membership fixture"
 kill_server
 start_server ""
 JAR9=$(mktemp)
@@ -1227,7 +1227,7 @@ CODE=$(http_code -X POST "$BASE/admin/deposits/evt_smoke_1/subscription" -H "$AD
 expect_code 409 "$CODE" "a post-back naming a DIFFERENT subscription is refused"
 
 say "== 51. recurring billing: the portal Plan row shows tier, price, status, renewal =="
-psql_smoke -q -c "INSERT INTO queue_members (queue_id, user_id, role) VALUES ('$WQ', $UID1, 'owner')" || fail "could not insert the deposit-queue membership fixture"
+psql_smoke -q -c "INSERT INTO queue_members (queue_id, user_id, role) VALUES ('$WQ', $UID1, 'owner') ON CONFLICT DO NOTHING" || fail "could not insert the deposit-queue membership fixture"
 kill_server
 start_server ""
 set_persona '{"provider": "github", "subject": "424242", "email": "dev@example.com", "email_verified": true, "name": "Dev One"}'
