@@ -22,8 +22,20 @@ namespace standby_gateway
 //   GET  /internal/metrics      ledger + solvency snapshot
 //   POST /admin/queues          provision a queue -> API key, shown ONCE
 //   POST /admin/queues/{id}/revoke    revoke a queue's API key
+//   POST /admin/deposits/{id}/convert    mark a deposit's conversion
+//                               requested and return the exact
+//                               subscription parameters for the
+//                               operator tool (tools/stripe_convert.py
+//                               performs the Stripe calls — the gateway
+//                               holds no Stripe API credential)
+//   POST /admin/deposits/{id}/subscription    the operator tool's
+//                               post-back: record the created
+//                               subscription on the deposit
 //   POST /webhooks/stripe       Stripe checkout.session.completed for
-//                               the deposit product -> auto-provision
+//                               the deposit product -> auto-provision;
+//                               charge.refunded -> revoke; invoice.*
+//                               and customer.subscription.* -> the
+//                               subscription lifecycle (BUILDING.md)
 //                               (only when STANDBY_STRIPE_WEBHOOK_SECRET
 //                               is set; otherwise the route is 404)
 //   GET  /portal/api/me         portal JSON API (portal.blood):
@@ -548,6 +560,10 @@ pub struct Server {
     provider_secret: str, // "" = /internal/* unauthenticated (local dev only)
     stripe_secret: str,
     stripe_product: str, // deposit product id the webhook provisions for
+    stripe_price_founding: str, // recurring price ids + the deposit
+    stripe_price_standard: str, // credit coupon (config.blood; the
+    stripe_coupon: str, // gateway never calls Stripe with them —
+    // they are parameters for the operator conversion tool)
     data_dir: str, // for the operator outbox (outbox.jsonl)
     providers: Vec<OAuthProvider>, // configured OAuth providers (oauth.blood)
     public_url: str, // base for OAuth redirect URIs
@@ -1010,6 +1026,23 @@ fn path_id(req: str, prefix: str) -> u64 {
     std.num.parse_u64(rest[0..digits]) ?? 0
 }
 
+// One subscription lifecycle webhook, resolved to its deposit and
+// persisted (recurring billing; BUILDING.md has the mapping table).
+// An event for a subscription we do not know is acknowledged and
+// ignored UNLOGGED — deliberately not joined to the seen set, so if
+// it merely beat the operator tool's post-back it can still match
+// when Stripe redelivers it.
+fn handle_sub_event(mut s: Server, mut c: Conn, event_id: str, sub_id: str, status: str, period_end: u64, customer_id: str, revoke: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, Libpq } {
+    let di = store_record_sub_event(mut s.gw, event_id, sub_id, status, period_end, customer_id, revoke)
+    if di == std.u64.MAX {
+        respond(mut c, "200 OK", "{\"received\": true, \"ignored\": \"unknown subscription\"}")
+        return
+    }
+    let dep_event = s.gw.deposits[di].event_id.clone()
+    log_event(mut s, ev_substate_body(event_id, dep_event, sub_id, status, period_end, customer_id, revoke))
+    respond(mut c, "200 OK", "{\"received\": true, \"subscription\": \"${json_escape(sub_id)}\", \"status\": \"${json_escape(status)}\"}")
+}
+
 // A verified Stripe event. Signature verification has already passed
 // (stripe.blood); everything here is idempotent — Stripe delivers
 // at-least-once, and the persisted seen-marker makes a redelivery a
@@ -1044,6 +1077,30 @@ fn handle_stripe_event(mut s: Server, mut c: Conn, body: str) needs { std.sys.Fs
         }
         return
     }
+    // Subscription lifecycle (recurring billing): the four events
+    // that keep a converted deposit's record true. invoice.paid
+    // keeps the queue active and advances the period;
+    // invoice.payment_failed flags past_due — FLAG ONLY: service
+    // continues through the documented grace policy (BUILDING.md),
+    // nothing is revoked here; customer.subscription.deleted is
+    // the terminal one — it cancels and revokes the queue's key,
+    // the same rule as a refund.
+    if stripe_event_type(body) == "invoice.paid" {
+        handle_sub_event(mut s, mut c, event_id, stripe_invoice_subscription(body), "active", stripe_period_end(body), stripe_subscription_customer(body), false)
+        return
+    }
+    if stripe_event_type(body) == "invoice.payment_failed" {
+        handle_sub_event(mut s, mut c, event_id, stripe_invoice_subscription(body), "past_due", stripe_period_end(body), stripe_subscription_customer(body), false)
+        return
+    }
+    if stripe_event_type(body) == "customer.subscription.updated" {
+        handle_sub_event(mut s, mut c, event_id, stripe_subscription_id(body), stripe_subscription_status(body), stripe_period_end(body), stripe_subscription_customer(body), false)
+        return
+    }
+    if stripe_event_type(body) == "customer.subscription.deleted" {
+        handle_sub_event(mut s, mut c, event_id, stripe_subscription_id(body), "canceled", stripe_period_end(body), stripe_subscription_customer(body), true)
+        return
+    }
     if stripe_event_type(body) != "checkout.session.completed" {
         respond(mut c, "200 OK", "{\"received\": true, \"ignored\": \"event type\"}")
         return
@@ -1075,6 +1132,10 @@ fn handle_stripe_event(mut s: Server, mut c: Conn, body: str) needs { std.sys.Fs
         answers: stripe_answers(body),
         payment_intent: stripe_payment_intent(body),
         refunded: false,
+        customer_id: stripe_session_customer(body),
+        sub_id: "",
+        sub_status: "",
+        sub_period_end: 0,
     }
     let qi = store_record_deposit(mut s.gw, d, kh, budget, maint, TIER_FOUNDING)
     if qi == std.u64.MAX {
@@ -1204,6 +1265,70 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
         }
         if api_key_of(req) != s.admin_token {
             respond_error(mut c, "401 Unauthorized", "invalid admin token")
+            return
+        }
+        // --- recurring billing: deposit conversion (BUILDING.md) ---
+        // {id} is the deposit's Stripe event id or its queue id.
+        // The gateway holds NO Stripe API credential: convert marks
+        // the deposit conversion-requested and returns the exact
+        // subscription parameters; tools/stripe_convert.py performs
+        // the Stripe calls and posts the result to /subscription.
+        if req.starts_with("POST /admin/deposits/") {
+            let rest = req["POST /admin/deposits/".len()..req.len()]
+            let slash = find_sub(rest, "/")
+            let dep_key = if slash == std.u64.MAX { "".clone() } else { rest[0..slash].clone() }
+            let di = store_deposit_index(s.gw, dep_key)
+            if di == std.u64.MAX {
+                respond_error(mut c, "404 Not Found", "no such deposit")
+                return
+            }
+            // Owned copies: the handlers below mutate the store, and
+            // a live view of the deposit cannot be held across that.
+            let dep_event = s.gw.deposits[di].event_id.clone()
+            let dep_queue = s.gw.deposits[di].queue_id.clone()
+            let dep_email = s.gw.deposits[di].email.clone()
+            let dep_customer = s.gw.deposits[di].customer_id.clone()
+            let dep_session = s.gw.deposits[di].session_id.clone()
+            let dep_sub = s.gw.deposits[di].sub_id.clone()
+            if req.contains("/subscription") {
+                let sub_id = json_str(body, "subscription")
+                let status = json_str(body, "status")
+                let period_end = json_u64(body, "current_period_end")
+                let customer = json_str(body, "customer")
+                if sub_id.len() == 0 {
+                    respond_error(mut c, "400 Bad Request", "missing subscription id")
+                    return
+                }
+                if dep_sub.len() > 0 && dep_sub != sub_id {
+                    respond_error(mut c, "409 Conflict", "deposit already has a different subscription")
+                    return
+                }
+                store_apply_sub_state(mut s.gw, di, sub_id, status, period_end, customer, false)
+                log_event(mut s, ev_substate_body("", dep_event, sub_id, status, period_end, customer, false))
+                let now_status = s.gw.deposits[di].sub_status.clone()
+                let now_period = s.gw.deposits[di].sub_period_end
+                respond(mut c, "200 OK", "{\"ok\": true, \"deposit\": \"${json_escape(dep_event)}\", \"subscription\": \"${json_escape(sub_id)}\", \"status\": \"${json_escape(now_status)}\", \"current_period_end\": ${now_period}}")
+                return
+            }
+            if req.contains("/convert") {
+                if dep_sub.len() > 0 {
+                    // Idempotent: a converted deposit reports its
+                    // existing subscription, never a second one.
+                    let now_status = s.gw.deposits[di].sub_status.clone()
+                    let now_period = s.gw.deposits[di].sub_period_end
+                    respond(mut c, "200 OK", "{\"ok\": true, \"converted\": true, \"deposit\": \"${json_escape(dep_event)}\", \"queue\": \"${json_escape(dep_queue)}\", \"subscription\": \"${json_escape(dep_sub)}\", \"status\": \"${json_escape(now_status)}\", \"current_period_end\": ${now_period}}")
+                    return
+                }
+                if store_mark_conversion_requested(mut s.gw, di) {
+                    log_event(mut s, ev_subreq_body(dep_event))
+                }
+                let qi2 = store_queue_index(s.gw, dep_queue)
+                let tier = if qi2 == std.u64.MAX { TIER_FOUNDING } else { s.gw.queues[qi2].tier }
+                let price = if tier == TIER_STANDARD { s.stripe_price_standard.clone() } else { s.stripe_price_founding.clone() }
+                respond(mut c, "200 OK", "{\"ok\": true, \"converted\": false, \"conversion_requested\": true, \"deposit\": \"${json_escape(dep_event)}\", \"queue\": \"${json_escape(dep_queue)}\", \"email\": \"${json_escape(dep_email)}\", \"customer\": \"${json_escape(dep_customer)}\", \"session\": \"${json_escape(dep_session)}\", \"tier\": \"${tier_name(tier)}\", \"price\": \"${json_escape(price)}\", \"coupon\": \"${json_escape(s.stripe_coupon)}\", \"amount_cents\": ${tier_price_cents(tier)}}")
+                return
+            }
+            respond_error(mut c, "404 Not Found", "unknown deposit action")
             return
         }
         if req.starts_with("POST /admin/queues/") && req.contains("/revoke") {
@@ -1589,7 +1714,7 @@ fn tick(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll,
 
 // ---------- main loop ----------
 
-pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, move gw: Store, move persist: Persist, admin_token: str, provider_secret: str, stripe_secret: str, stripe_product: str, data_dir: str, move providers: Vec<OAuthProvider>, public_url: str, portal_dir: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Random, Libpq } {
+pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, move gw: Store, move persist: Persist, admin_token: str, provider_secret: str, stripe_secret: str, stripe_product: str, stripe_price_founding: str, stripe_price_standard: str, stripe_coupon: str, data_dir: str, move providers: Vec<OAuthProvider>, public_url: str, portal_dir: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Random, Libpq } {
     let s = Server {
         clients: Vec.new_linear<Client>(),
         gw: gw,
@@ -1598,6 +1723,9 @@ pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, move gw: Store, move p
         provider_secret: provider_secret.clone(),
         stripe_secret: stripe_secret.clone(),
         stripe_product: stripe_product.clone(),
+        stripe_price_founding: stripe_price_founding.clone(),
+        stripe_price_standard: stripe_price_standard.clone(),
+        stripe_coupon: stripe_coupon.clone(),
         data_dir: data_dir.clone(),
         providers: providers,
         public_url: public_url.clone(),
@@ -1658,7 +1786,7 @@ pub fn run(listener: std.os.Fd, mut poll: std.sys.Poller, move gw: Store, move p
     }
 }
 
-pub fn serve(port: u16, move gw: Store, move persist: Persist, admin_token: str, provider_secret: str, stripe_secret: str, stripe_product: str, data_dir: str, move providers: Vec<OAuthProvider>, public_url: str, portal_dir: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Random, Libpq } fails { std.sys.IoError } {
+pub fn serve(port: u16, move gw: Store, move persist: Persist, admin_token: str, provider_secret: str, stripe_secret: str, stripe_product: str, stripe_price_founding: str, stripe_price_standard: str, stripe_coupon: str, data_dir: str, move providers: Vec<OAuthProvider>, public_url: str, portal_dir: str, hold_ns: u64, keepalive_ns: u64, controller_tick_ns: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Random, Libpq } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1024, v6_only: .None })?
     let blocked: Option<std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(listener, true)?
@@ -1682,7 +1810,7 @@ pub fn serve(port: u16, move gw: Store, move persist: Persist, admin_token: str,
         },
         .Some(queue) => {
             let q = queue
-            let stopped = run(listener, mut q, move gw, move persist, admin_token, provider_secret, stripe_secret, stripe_product, data_dir, move providers, public_url, portal_dir, hold_ns, keepalive_ns, controller_tick_ns)
+            let stopped = run(listener, mut q, move gw, move persist, admin_token, provider_secret, stripe_secret, stripe_product, stripe_price_founding, stripe_price_standard, stripe_coupon, data_dir, move providers, public_url, portal_dir, hold_ns, keepalive_ns, controller_tick_ns)
             std.sys.Poll.close(mut q) ?? ()
             close_fd(move listener)
             fail stopped
@@ -1716,6 +1844,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
     let stripe_secret = std.sys.Env.var("STANDBY_STRIPE_WEBHOOK_SECRET") ?? ""
     let stripe_product_raw = std.sys.Env.var("STANDBY_STRIPE_DEPOSIT_PRODUCT") ?? ""
     let stripe_product = if stripe_product_raw.len() > 0 { stripe_product_raw } else { "prod_Vv1006Q5ezbk8u".clone() }
+    // Recurring billing parameters (config.blood holds the live ids;
+    // env overrides exist for tests and future price changes). These
+    // are handed to the operator conversion tool by the admin convert
+    // endpoint — the gateway itself never calls Stripe.
+    let spf_raw = std.sys.Env.var("STANDBY_STRIPE_PRICE_FOUNDING") ?? ""
+    let stripe_price_founding = if spf_raw.len() > 0 { spf_raw } else { STRIPE_PRICE_FOUNDING.clone() }
+    let sps_raw = std.sys.Env.var("STANDBY_STRIPE_PRICE_STANDARD") ?? ""
+    let stripe_price_standard = if sps_raw.len() > 0 { sps_raw } else { STRIPE_PRICE_STANDARD.clone() }
+    let spc_raw = std.sys.Env.var("STANDBY_STRIPE_COUPON_ID") ?? ""
+    let stripe_coupon = if spc_raw.len() > 0 { spc_raw } else { STRIPE_COUPON_DEPOSIT.clone() }
     let raw_dir = std.sys.Env.var("STANDBY_DATA_DIR") ?? ""
     let data_dir = if raw_dir.len() > 0 { raw_dir } else { "./data".clone() }
     let snap_every = env_u64("STANDBY_SNAPSHOT_EVERY", 128)
@@ -1804,7 +1942,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
         std.sys.Stdio.eprintln("stripe webhook disabled (STANDBY_STRIPE_WEBHOOK_SECRET is not set)")
     }
     try {
-        serve(port, move gw, move persist, admin_token, provider_secret, stripe_secret, stripe_product, data_dir, move providers, public_url, portal_dir, hold_secs * 1000000000, keepalive_secs * 1000000000, tick_secs * 1000000000)?
+        serve(port, move gw, move persist, admin_token, provider_secret, stripe_secret, stripe_product, stripe_price_founding, stripe_price_standard, stripe_coupon, data_dir, move providers, public_url, portal_dir, hold_secs * 1000000000, keepalive_secs * 1000000000, tick_secs * 1000000000)?
         0
     } catch {
         _ => 1,
