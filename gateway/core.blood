@@ -72,6 +72,18 @@ pub struct Job {
     done_ns: u64, // monotonic ns at completion; 0 = not completed in this process. Runtime-only.
     lease_until_ns: u64, // provider lease deadline, monotonic ns (TRD §2.2); 0 = no live lease. Runtime-only, never persisted.
     submit_ns: u64, // monotonic submit stamp (portal median wait); 0 = unstamped. Runtime-only, never persisted.
+    // Canary probes (TRD §5): 0 = customer job; CANARY_CACHE_FIRST /
+    // CANARY_CACHE_SECOND / CANARY_NEEDLE = a gateway-generated probe
+    // on the reserved canary queue. Canary jobs are runtime-only:
+    // they are never written to the event log and are skipped by
+    // snapshots, so a restart simply loses an in-flight round (the
+    // trust record's round state is runtime-only too, and restarts
+    // at stage 0). canary_expect is the needle token a CANARY_NEEDLE
+    // job's result must contain.
+    canary: u64,
+    canary_expect: str,
+    dispatch_ns: u64, // monotonic ns when leased to a provider; 0 = never leased in this process. Runtime-only. Feeds the TTFT profile (§5).
+    first_chunk_ns: u64, // monotonic ns of the first streamed chunk; 0 = none yet. Runtime-only.
 }
 
 // ---------- ledger ----------
@@ -121,6 +133,38 @@ pub struct Provider {
     last_seen_ns: u64,
 }
 
+// ---------- provider trust (TRD §5, §4.4) ----------
+
+// One record per (provider, model) pair the canary prober tracks.
+// Durable fields (score, probe counters, perf EWMAs, verdicts) are
+// persisted via "trust" events + snapshot lines (persist.blood);
+// the round state (stage, in-flight probe job, first-send TTFT,
+// real-job claim window) is runtime-only: after a restart the
+// durable score stands, any half-finished round is forgotten, and
+// the next round starts clean.
+pub struct TrustRecord {
+    provider_id: str,
+    model: str,
+    score: f64, // 0..1; TRUST_START for a new pair
+    probes_passed: u64,
+    probes_failed: u64,
+    ttft_ewma_ns: f64, // gateway-measured time-to-first-chunk EWMA over probe jobs
+    toks_ewma: f64, // gateway-measured delivered tok/s EWMA over probe jobs
+    last_verdict: u64, // VERDICT_* of the most recent probe of any kind
+    last_cache_verdict: u64, // VERDICT_* of the most recent cache probe
+    last_probe_ns: u64, // monotonic ns of the most recent verdict (display; a previous boot's clock reads stale, like provider liveness)
+    last_xcheck_fail: bool, // the §4.4 cross-check penalized this pair at its last failed cache verdict
+    // --- runtime-only round state ---
+    stage: u64, // 0 = idle; otherwise the CANARY_* kind of the probe in flight
+    probe_job: u64, // the in-flight probe's job id (0 = none)
+    cache1_ttft_ns: u64, // measured TTFT of this round's first cache send
+    last_round_ns: u64, // monotonic ns when the last round closed (cadence clock)
+    rounds: u64, // rounds started (also salts the needle token)
+    claim_cached_sum: u64, // real-job advisory cached claims since the last cache verdict
+    claim_prompt_sum: u64, // real-job prompt tokens over the same window
+    claim_jobs: u64, // real jobs in the window
+}
+
 // ---------- store ----------
 
 pub struct Store {
@@ -148,6 +192,12 @@ pub struct Store {
     members: Vec<QueueMember>,
     next_user_id: u64,
     next_session_id: u64,
+    // Canary & trust (TRD §5): per-(provider, model) trust records,
+    // and the probe cadence. canary_interval_ns is runtime config
+    // (STANDBY_CANARY_INTERVAL_SECS), like the lease: 0 = prober
+    // disabled, no gating, no probes — the pre-canary behavior.
+    trust: Vec<TrustRecord>,
+    canary_interval_ns: u64,
 }
 
 pub fn Store.new(ratio: f64) -> Store {
@@ -171,6 +221,8 @@ pub fn Store.new(ratio: f64) -> Store {
         members: Vec.new<QueueMember>(),
         next_user_id: 0,
         next_session_id: 0,
+        trust: Vec.new<TrustRecord>(),
+        canary_interval_ns: 0,
     }
 }
 
@@ -351,6 +403,10 @@ pub fn store_submit_hashed(mut s: Store, queue_id: str, model: str, prompt: str,
         done_ns: 0,
         lease_until_ns: 0,
         submit_ns: 0,
+        canary: 0,
+        canary_expect: "",
+        dispatch_ns: 0,
+        first_chunk_ns: 0,
     })
     id
 }
@@ -447,11 +503,24 @@ pub fn store_pull(mut s: Store, provider_id: str, models: Vec<str>, now_ns: u64)
         if s.jobs[ji].state != JOB_QUEUED {
             continue
         }
+        if s.jobs[ji].canary > 0 {
+            // Canary probes are dispatched ONLY by store_canary_pull,
+            // to the provider they target — never by the open
+            // scheduler scan (a probe served by the wrong provider
+            // measures nothing).
+            continue
+        }
         if !model_wanted(models, s.jobs[ji].model) {
             continue
         }
         let qi = store_queue_index(s, s.jobs[ji].queue_id)
         if qi == std.u64.MAX {
+            continue
+        }
+        if !store_trust_eligible(s, provider_id, s.jobs[ji].model) {
+            // Trust gate (TRD §5): with the prober enabled, a
+            // provider below the serve threshold for this model gets
+            // canary traffic only, however good the job looks.
             continue
         }
         if store_tranche(s, qi, s.jobs[ji]) == 2 {
@@ -491,6 +560,7 @@ pub fn store_pull(mut s: Store, provider_id: str, models: Vec<str>, now_ns: u64)
     s.jobs[best].state = JOB_RUNNING
     s.jobs[best].provider_id = provider_id.clone()
     s.jobs[best].lease_until_ns = if s.lease_ns > 0 { now_ns + s.lease_ns } else { 0 }
+    s.jobs[best].dispatch_ns = now_ns
     s.queues[qi].in_flight += 1
     s.jobs[best].id
 }
@@ -532,6 +602,12 @@ pub fn store_chunk(mut s: Store, job_id: u64, text: str, now_ns: u64) -> u64 {
     if s.lease_ns > 0 {
         s.jobs[ji].lease_until_ns = now_ns + s.lease_ns
     }
+    if s.jobs[ji].first_chunk_ns == 0 {
+        // Time-to-first-chunk is measured HERE, at the gateway —
+        // the one cache/performance signal a provider cannot
+        // fabricate in a report (TRD §5, §13.9).
+        s.jobs[ji].first_chunk_ns = now_ns
+    }
     s.jobs[ji].got_tokens += count_tokens(text)
     let prev = s.jobs[ji].result
     s.jobs[ji].result = "${prev}${text}"
@@ -557,6 +633,24 @@ fn finalize_complete(mut s: Store, ji: u64, reported_tokens: u64, cached_eff: u6
     let prompt_tokens = s.jobs[ji].prompt_tokens
     let job_queue = s.jobs[ji].queue_id.clone()
     let job_model = s.jobs[ji].model.clone()
+    if s.jobs[ji].canary > 0 {
+        // Canary completion: the verdict was already applied by
+        // store_complete (canary_on_complete). A probe is the
+        // gateway's own verification traffic — it writes NO ledger
+        // entry, moves NO queue's served/burn/score, and does not
+        // feed the reported-token fraud totals. Only the lease
+        // bookkeeping closes out.
+        s.jobs[ji].value = 0.0
+        s.jobs[ji].reported_tokens = reported_tokens
+        s.jobs[ji].cached_tokens = cached_eff
+        s.jobs[ji].lease_until_ns = 0
+        s.jobs[ji].prompt = ""
+        s.jobs[ji].state = JOB_DONE
+        if qi != std.u64.MAX && s.queues[qi].in_flight > 0 {
+            s.queues[qi].in_flight -= 1
+        }
+        return true
+    }
     let weighted = (prompt_tokens - cached_eff).to_f64() + completion.to_f64() + 0.1 * cached_eff.to_f64()
     let value = model_value_f(job_model, weighted)
     s.jobs[ji].value = value
@@ -617,6 +711,20 @@ pub fn store_complete(mut s: Store, job_id: u64, reported_tokens: u64, cached_cl
     }
     let cached_eff = if cached_claim < s.jobs[ji].prompt_tokens { cached_claim } else { s.jobs[ji].prompt_tokens }
     s.jobs[ji].done_ns = now_ns
+    if s.jobs[ji].canary > 0 {
+        // A probe finished: judge it (score, perf profile,
+        // cross-check) while the result text and the RAW claim are
+        // still on the job — finalize below prices only the capped
+        // claim and drops the prompt.
+        canary_on_complete(mut s, ji, cached_claim, now_ns)
+    } else if s.canary_interval_ns > 0 {
+        // A real job finished under the prober: bank its advisory
+        // cache claim in the (provider, model) cross-check window
+        // (TRD §4.4). The RAW claim goes in — the window exists to
+        // compare what the provider SAYS against what probes
+        // MEASURE, so it must not be pre-capped into politeness.
+        trust_claim_note(mut s, s.jobs[ji].provider_id.clone(), s.jobs[ji].model.clone(), cached_claim, s.jobs[ji].prompt_tokens)
+    }
     finalize_complete(mut s, ji, reported_tokens, cached_eff)
 }
 
@@ -834,6 +942,336 @@ pub fn store_heartbeat(mut s: Store, provider_id: str, models: str, now_ns: u64)
             }
         }
     }
+}
+
+// ---------- canary probes & trust scoring (TRD §5, §4.4) ----------
+
+pub fn store_trust_index(s: Store, provider_id: str, model: str) -> u64 {
+    for i in 0..s.trust.len() {
+        if s.trust[i].provider_id == provider_id && s.trust[i].model == model {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+// Find the (provider, model) trust record, creating it at the
+// probationary TRUST_START when the pair is first seen.
+pub fn store_trust_touch(mut s: Store, provider_id: str, model: str) -> u64 {
+    let found = store_trust_index(s, provider_id, model)
+    if found != std.u64.MAX {
+        return found
+    }
+    s.trust.push(TrustRecord {
+        provider_id: provider_id.clone(),
+        model: model.clone(),
+        score: TRUST_START,
+        probes_passed: 0,
+        probes_failed: 0,
+        ttft_ewma_ns: 0.0,
+        toks_ewma: 0.0,
+        last_verdict: VERDICT_NONE,
+        last_cache_verdict: VERDICT_NONE,
+        last_probe_ns: 0,
+        last_xcheck_fail: false,
+        stage: 0,
+        probe_job: 0,
+        cache1_ttft_ns: 0,
+        last_round_ns: 0,
+        rounds: 0,
+        claim_cached_sum: 0,
+        claim_prompt_sum: 0,
+        claim_jobs: 0,
+    })
+    s.trust.len() - 1
+}
+
+// The score arithmetic, pure so the tests can pin it exactly:
+// pass climbs by TRUST_PASS_STEP (capped at 1), fail drops by
+// TRUST_FAIL_STEP (floored at 0), hard fail ALSO caps at
+// TRUST_HARD_CAP — one hard fail takes any score to near-zero,
+// per TRD §5 ("falls sharply on canary failure").
+pub fn trust_apply_score(score: f64, verdict: u64) -> f64 {
+    if verdict == VERDICT_PASS {
+        let up = score + TRUST_PASS_STEP
+        return if up > 1.0 { 1.0 } else { up }
+    }
+    if verdict == VERDICT_HARD {
+        let down = score - TRUST_FAIL_STEP
+        let capped = if down > TRUST_HARD_CAP { TRUST_HARD_CAP } else { down }
+        return if capped < 0.0 { 0.0 } else { capped }
+    }
+    if verdict == VERDICT_FAIL {
+        let down = score - TRUST_FAIL_STEP
+        return if down < 0.0 { 0.0 } else { down }
+    }
+    score
+}
+
+// May this (provider, model) serve CUSTOMER jobs? With the prober
+// disabled every pair may (the pre-canary behavior, bit for bit).
+// Enabled: the pair needs a trust record at or over the serve
+// threshold — a pair with no record is probationary by definition
+// and gets canary traffic only until it earns eligibility.
+pub fn store_trust_eligible(s: Store, provider_id: str, model: str) -> bool {
+    if s.canary_interval_ns == 0 {
+        return true
+    }
+    let ti = store_trust_index(s, provider_id, model)
+    if ti == std.u64.MAX {
+        return false
+    }
+    s.trust[ti].score >= TRUST_SERVE_MIN
+}
+
+// Judge a cache probe's second send from MEASURED time and the
+// advisory claim (TRD §14.7's rule in gateway-observable terms):
+//   claimed hit + measured hit     -> PASS (the claim checks out)
+//   no claim + measured hit        -> PASS (caching works; the
+//                                      claim is advisory, silence
+//                                      is not a lie)
+//   claimed hit + no measured hit  -> HARD FAIL (the §13.9 lie:
+//                                      the report says hit, the
+//                                      clock says prefill)
+//   no claim + no measured hit     -> FAIL (the cache is off)
+// With no timing evidence at all (both sends unmeasurable), a
+// claim cannot be refuted and passes — the gateway convicts on
+// evidence, not on absence.
+pub fn canary_cache_verdict(ttft1_ns: u64, ttft2_ns: u64, claim: u64, prompt_tokens: u64) -> u64 {
+    let claimed = prompt_tokens > 0 && claim.to_f64() >= CANARY_CLAIM_HIT_FRACTION * prompt_tokens.to_f64()
+    let observed = ttft1_ns > 0 && ttft2_ns > 0 && ttft2_ns.to_f64() <= CANARY_TTFT_HIT_RATIO * ttft1_ns.to_f64()
+    if claimed && !observed {
+        if ttft1_ns == 0 && ttft2_ns == 0 {
+            return VERDICT_PASS
+        }
+        return VERDICT_HARD
+    }
+    if observed {
+        return VERDICT_PASS
+    }
+    VERDICT_FAIL
+}
+
+// The fixed probe prefix (~870 gateway tokens). IDENTICAL for every
+// cache send to every provider of a model — that is what makes the
+// second send a repeat: a caching engine must serve it from its
+// prefix cache, and the gateway compares measured times.
+pub fn canary_cache_prompt(model: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(8192)
+    b.push_str("standby-cache-probe ${model}: the reference text below is identical on every probe; read it and then follow the final instruction. ")
+    for i in 0..60 {
+        b.push_str("block ${i} lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ")
+    }
+    b.push_str("Final instruction: reply with the single word ok")
+    b.to_str() ?? ""
+}
+
+// The capability needle for one probe round: a token derived from
+// the pair and the round counter, so each round's needle differs
+// and a canned answer to last round's probe fails this round's.
+pub fn canary_needle_token(provider_id: str, model: str, round: u64) -> str {
+    let h = content_hash("${provider_id}|${model}|${round}")
+    "NDL-${h[0..12]}"
+}
+
+pub fn canary_needle_prompt(token: str) -> str {
+    "standby-capability-probe: exact-format check. Your reply must contain the following token exactly as written, and nothing else: CANARY-NEEDLE: ${token}"
+}
+
+fn store_ensure_canary_queue(mut s: Store) {
+    if store_queue_index(s, CANARY_QUEUE_ID) == std.u64.MAX {
+        // The canary queue's budget is effectively unbounded and its
+        // served accounting never moves (canary completions skip the
+        // ledger and the burn), so the queue exists purely to give
+        // probe jobs a home the store's bookkeeping understands.
+        // Its key hash is empty — no API key hash can equal it, so
+        // no client credential can ever resolve to this queue.
+        let _ = store_add_queue_full(mut s, CANARY_QUEUE_ID, "", 1000000000000.0, 0.0, TIER_STANDARD, NET_STANDARD)
+    }
+}
+
+fn trust_note_perf(mut s: Store, ti: u64, ttft_ns: u64, tokens: u64, delivery_ns: u64) {
+    let ttft = ttft_ns.to_f64()
+    s.trust[ti].ttft_ewma_ns = if s.trust[ti].ttft_ewma_ns <= 0.0 { ttft } else { (1.0 - TRUST_EWMA_ALPHA) * s.trust[ti].ttft_ewma_ns + TRUST_EWMA_ALPHA * ttft }
+    if delivery_ns > 0 && tokens > 0 {
+        let rate = tokens.to_f64() * 1000000000.0 / delivery_ns.to_f64()
+        s.trust[ti].toks_ewma = if s.trust[ti].toks_ewma <= 0.0 { rate } else { (1.0 - TRUST_EWMA_ALPHA) * s.trust[ti].toks_ewma + TRUST_EWMA_ALPHA * rate }
+    }
+}
+
+fn trust_apply_verdict(mut s: Store, ti: u64, verdict: u64, is_cache: bool, now_ns: u64) {
+    s.trust[ti].score = trust_apply_score(s.trust[ti].score, verdict)
+    if verdict == VERDICT_PASS {
+        s.trust[ti].probes_passed += 1
+    } else {
+        s.trust[ti].probes_failed += 1
+    }
+    s.trust[ti].last_verdict = verdict
+    if is_cache {
+        s.trust[ti].last_cache_verdict = verdict
+    }
+    s.trust[ti].last_probe_ns = now_ns
+}
+
+// Bank one real job's advisory cache claim in the (provider, model)
+// cross-check window (TRD §4.4). Called only on the live completion
+// path — replayed completions do not re-bank (the window is a
+// heuristic sample of recent behavior, not an account).
+pub fn trust_claim_note(mut s: Store, provider_id: str, model: str, claim: u64, prompt_tokens: u64) {
+    if provider_id.len() == 0 {
+        return
+    }
+    let ti = store_trust_touch(mut s, provider_id, model)
+    s.trust[ti].claim_cached_sum += claim
+    s.trust[ti].claim_prompt_sum += prompt_tokens
+    s.trust[ti].claim_jobs += 1
+}
+
+// Judge a finished probe. Runs inside store_complete, before
+// finalize, while the result text and the provider's RAW claim are
+// still on the job.
+fn canary_on_complete(mut s: Store, ji: u64, raw_claim: u64, now_ns: u64) {
+    let provider_id = s.jobs[ji].provider_id.clone()
+    let model = s.jobs[ji].model.clone()
+    let kind = s.jobs[ji].canary
+    let ti = store_trust_touch(mut s, provider_id, model)
+    // Performance profile (TRD §5): TTFT is dispatch -> first chunk,
+    // both stamped by the gateway; delivered tok/s is the gateway
+    // count over first-chunk -> completion.
+    let ttft: u64 = if s.jobs[ji].dispatch_ns > 0 && s.jobs[ji].first_chunk_ns > s.jobs[ji].dispatch_ns { s.jobs[ji].first_chunk_ns - s.jobs[ji].dispatch_ns } else { 0 }
+    if ttft > 0 {
+        let delivery_ns = if now_ns > s.jobs[ji].first_chunk_ns { now_ns - s.jobs[ji].first_chunk_ns } else { 0 }
+        trust_note_perf(mut s, ti, ttft, s.jobs[ji].got_tokens, delivery_ns)
+    }
+    if kind == CANARY_CACHE_FIRST {
+        // Baseline only: the second send is judged against this.
+        s.trust[ti].cache1_ttft_ns = ttft
+    } else if kind == CANARY_CACHE_SECOND {
+        let v = canary_cache_verdict(s.trust[ti].cache1_ttft_ns, ttft, raw_claim, s.jobs[ji].prompt_tokens)
+        // Cross-check (TRD §4.4, v1): if the measured verdict failed
+        // AND the provider's real-job claims over the window said
+        // "mostly hits", the claims were inflated — an extra
+        // penalty on top of the verdict, once per window.
+        let inflated = s.trust[ti].claim_jobs >= CANARY_XCHECK_MIN_JOBS && s.trust[ti].claim_prompt_sum > 0 && s.trust[ti].claim_cached_sum * 2 >= s.trust[ti].claim_prompt_sum
+        trust_apply_verdict(mut s, ti, v, true, now_ns)
+        if v != VERDICT_PASS && inflated {
+            let down = s.trust[ti].score - TRUST_XCHECK_PENALTY
+            s.trust[ti].score = if down < 0.0 { 0.0 } else { down }
+            s.trust[ti].last_xcheck_fail = true
+        } else {
+            s.trust[ti].last_xcheck_fail = false
+        }
+        // The window closes at every cache verdict, pass or fail.
+        s.trust[ti].claim_cached_sum = 0
+        s.trust[ti].claim_prompt_sum = 0
+        s.trust[ti].claim_jobs = 0
+    } else if kind == CANARY_NEEDLE {
+        let expect = s.jobs[ji].canary_expect.clone()
+        let v = if expect.len() > 0 && s.jobs[ji].result.contains(expect) { VERDICT_PASS } else { VERDICT_HARD }
+        trust_apply_verdict(mut s, ti, v, false, now_ns)
+    }
+    s.trust[ti].last_probe_ns = now_ns
+}
+
+// Create one probe job on the canary queue and lease it to the
+// provider it targets. The job is a first-class store job (the pull
+// protocol serves it unchanged) but is never event-logged and never
+// snapshotted: it exists only in this process's memory.
+fn canary_dispatch(mut s: Store, ti: u64, provider_id: str, model: str, kind: u64, now_ns: u64) -> u64 {
+    let token = canary_needle_token(provider_id, model, s.trust[ti].rounds)
+    let prompt = if kind == CANARY_NEEDLE { canary_needle_prompt(token.clone()) } else { canary_cache_prompt(model) }
+    let id = store_submit(mut s, CANARY_QUEUE_ID, model, prompt, CANARY_MAX_TOKENS, "")
+    let ji = store_job_index(s, id)
+    s.jobs[ji].canary = kind
+    s.jobs[ji].canary_expect = if kind == CANARY_NEEDLE { token } else { "".clone() }
+    s.jobs[ji].state = JOB_RUNNING
+    s.jobs[ji].provider_id = provider_id.clone()
+    s.jobs[ji].lease_until_ns = if s.lease_ns > 0 { now_ns + s.lease_ns } else { 0 }
+    s.jobs[ji].dispatch_ns = now_ns
+    let qi = store_queue_index(s, CANARY_QUEUE_ID)
+    if qi != std.u64.MAX {
+        s.queues[qi].in_flight += 1
+    }
+    s.trust[ti].stage = kind
+    s.trust[ti].probe_job = id
+    id
+}
+
+// The prober's half of the pull protocol, called by the HTTP layer
+// BEFORE the customer scheduler: returns a probe job id for this
+// provider, or 0 when no probe is due or in flight for it. A round
+// is three probes — cache send 1, cache send 2, needle — advanced
+// one per pull as the previous probe reaches a terminal state, at
+// most one round per (provider, model) per canary interval.
+pub fn store_canary_pull(mut s: Store, provider_id: str, models: Vec<str>, now_ns: u64) -> u64 {
+    if s.canary_interval_ns == 0 {
+        return 0
+    }
+    store_ensure_canary_queue(mut s)
+    for mi in 0..models.len() {
+        let model = models[mi].clone()
+        let ti = store_trust_touch(mut s, provider_id, model)
+        let stage = s.trust[ti].stage
+        if stage == 0 {
+            let last = s.trust[ti].last_round_ns
+            let due = last == 0 || last > now_ns || now_ns - last >= s.canary_interval_ns
+            if !due {
+                continue
+            }
+            s.trust[ti].rounds += 1
+            return canary_dispatch(mut s, ti, provider_id, model, CANARY_CACHE_FIRST, now_ns)
+        }
+        // A round is in flight for this pair: inspect its probe job.
+        let job_id = s.trust[ti].probe_job
+        let ji = store_job_index(s, job_id)
+        if ji == std.u64.MAX {
+            // The probe is gone (restart: probes are runtime-only).
+            // Abandon the round; the score stands.
+            s.trust[ti].stage = 0
+            s.trust[ti].probe_job = 0
+            s.trust[ti].last_round_ns = now_ns
+            continue
+        }
+        let st = s.jobs[ji].state
+        if st == JOB_RUNNING {
+            continue // still out (with this or another pull); try the next model
+        }
+        if st == JOB_QUEUED {
+            // The lease expired before completion and the job was
+            // requeued (the open scheduler never touches canary
+            // jobs, so it waited): re-lease it to its target.
+            s.jobs[ji].state = JOB_RUNNING
+            s.jobs[ji].provider_id = provider_id.clone()
+            s.jobs[ji].lease_until_ns = if s.lease_ns > 0 { now_ns + s.lease_ns } else { 0 }
+            s.jobs[ji].dispatch_ns = now_ns
+            let qi = store_queue_index(s, CANARY_QUEUE_ID)
+            if qi != std.u64.MAX {
+                s.queues[qi].in_flight += 1
+            }
+            return job_id
+        }
+        if st == JOB_FAILED {
+            // The probe died unrecoverably (e.g. crash recovery
+            // failed it): that is a failed probe, and the round ends.
+            trust_apply_verdict(mut s, ti, VERDICT_FAIL, stage != CANARY_NEEDLE, now_ns)
+            s.trust[ti].stage = 0
+            s.trust[ti].probe_job = 0
+            s.trust[ti].last_round_ns = now_ns
+            continue
+        }
+        // DONE — its verdict landed at completion. Advance the round.
+        if stage == CANARY_CACHE_FIRST {
+            return canary_dispatch(mut s, ti, provider_id, model, CANARY_CACHE_SECOND, now_ns)
+        }
+        if stage == CANARY_CACHE_SECOND {
+            return canary_dispatch(mut s, ti, provider_id, model, CANARY_NEEDLE, now_ns)
+        }
+        // The needle finished: the round closes.
+        s.trust[ti].stage = 0
+        s.trust[ti].probe_job = 0
+        s.trust[ti].last_round_ns = now_ns
+    }
+    0
 }
 
 // ---------- invariant helpers (used by tests and /metrics) ----------
@@ -1714,4 +2152,228 @@ test "retention: prompt dies at completion; result dies at completion + TTL" {
     let again = store_submit(mut s, "q", "deepseek-flash", "secret prompt words", 100, "k-ret")
     assert again == id
     assert s.jobs.len() == 1
+}
+
+// ---------- canary & trust (TRD §5, §4.4) ----------
+
+test "trust score arithmetic is pinned to the TRD §5 steps" {
+    // pass: +TRUST_PASS_STEP, capped at 1
+    assert trust_apply_score(0.5, VERDICT_PASS) == 0.6
+    assert trust_apply_score(0.95, VERDICT_PASS) == 1.0
+    // fail: -TRUST_FAIL_STEP, floored at 0
+    assert trust_apply_score(0.5, VERDICT_FAIL) == 0.3
+    assert trust_apply_score(0.1, VERDICT_FAIL) == 0.0
+    // hard fail: the step AND the TRUST_HARD_CAP — any score lands
+    // at or under the cap in one verdict
+    assert trust_apply_score(0.5, VERDICT_HARD) == 0.2
+    assert trust_apply_score(1.0, VERDICT_HARD) == 0.2
+    assert trust_apply_score(0.1, VERDICT_HARD) == 0.0
+    // a non-verdict changes nothing
+    assert trust_apply_score(0.5, VERDICT_NONE) == 0.5
+    // the probation arithmetic: start + cache pass + needle pass
+    // clears the serve threshold exactly (0.5 -> 0.6 -> 0.7)
+    let after = trust_apply_score(trust_apply_score(TRUST_START, VERDICT_PASS), VERDICT_PASS)
+    assert after == 0.7
+    assert after >= TRUST_SERVE_MIN
+    assert TRUST_START < TRUST_SERVE_MIN // a new pair cannot serve on day one
+}
+
+test "cache verdict matrix: claim, measurement, and the lie" {
+    // hit claimed and measured: pass
+    assert canary_cache_verdict(400000000, 50000000, 800, 800) == VERDICT_PASS
+    // hit measured, nothing claimed: pass (silence is not a lie)
+    assert canary_cache_verdict(400000000, 50000000, 0, 800) == VERDICT_PASS
+    // hit claimed, full prefill measured: the §13.9 lie -> hard fail
+    assert canary_cache_verdict(400000000, 390000000, 800, 800) == VERDICT_HARD
+    // nothing claimed, no hit: the cache is simply off -> fail
+    assert canary_cache_verdict(400000000, 390000000, 0, 800) == VERDICT_FAIL
+    // a claim under half the prompt is not a claimed hit: no hit -> fail
+    assert canary_cache_verdict(400000000, 390000000, 399, 800) == VERDICT_FAIL
+    // exactly half the prompt claimed counts as a claimed hit -> hard
+    assert canary_cache_verdict(400000000, 390000000, 400, 800) == VERDICT_HARD
+    // boundary: second send at exactly the hit ratio is a hit
+    assert canary_cache_verdict(400000000, 200000000, 800, 800) == VERDICT_PASS
+    // no timing evidence at all: a claim cannot be refuted
+    assert canary_cache_verdict(0, 0, 800, 800) == VERDICT_PASS
+    // ...but with no claim either, an unmeasured pair still fails
+    assert canary_cache_verdict(0, 0, 0, 800) == VERDICT_FAIL
+}
+
+// A store with the prober enabled and a queue holding one customer
+// job; helper for the canary flow tests below.
+fn canary_test_store() -> Store {
+    let s = Store.new(DEFAULT_RATIO)
+    s.canary_interval_ns = 1000000000 // 1s
+    s.lease_ns = 30000000000 // 30s
+    let _ = store_add_queue(mut s, "q", "k")
+    s
+}
+
+// Run one full probe round for (provider, model) against the store,
+// simulating an honest provider: cache sends stream their first
+// chunk at the given TTFTs, the needle echoes its token. Returns
+// the trust record index.
+fn canary_run_round(mut s: Store, provider: str, model: str, t1: u64, t2: u64, claim2: u64, needle_ok: bool, now: u64) -> u64 {
+    let models = Vec.new<str>()
+    models.push(model.clone())
+    // cache send 1
+    let j1 = store_canary_pull(mut s, provider, models.clone(), now)
+    assert j1 > 0
+    let ji1 = store_job_index(s, j1)
+    assert s.jobs[ji1].canary == CANARY_CACHE_FIRST
+    assert s.jobs[ji1].queue_id == CANARY_QUEUE_ID
+    store_chunk(mut s, j1, "ok", now + t1)
+    assert store_complete(mut s, j1, 1, 0, now + t1 + 1000000)
+    // cache send 2
+    let j2 = store_canary_pull(mut s, provider, models.clone(), now + 2000000)
+    assert j2 > 0
+    let ji2 = store_job_index(s, j2)
+    assert s.jobs[ji2].canary == CANARY_CACHE_SECOND
+    store_chunk(mut s, j2, "ok", now + 2000000 + t2)
+    assert store_complete(mut s, j2, 1, claim2, now + 2000000 + t2 + 1000000)
+    // needle
+    let j3 = store_canary_pull(mut s, provider, models.clone(), now + 4000000)
+    assert j3 > 0
+    let ji3 = store_job_index(s, j3)
+    assert s.jobs[ji3].canary == CANARY_NEEDLE
+    let text = if needle_ok { s.jobs[ji3].canary_expect.clone() } else { "no idea".clone() }
+    store_chunk(mut s, j3, text, now + 5000000)
+    assert store_complete(mut s, j3, 1, 0, now + 6000000)
+    // the round closed: another pull inside the interval yields nothing
+    assert store_canary_pull(mut s, provider, models.clone(), now + 7000000) == 0
+    store_trust_index(s, provider, model)
+}
+
+test "canary: an honest provider earns eligibility, and probes never touch customer accounting" {
+    let s = canary_test_store()
+    let models = Vec.new<str>()
+    models.push("deepseek-flash")
+    // before any probe: probationary — the customer job waits
+    let cust = store_submit(mut s, "q", "deepseek-flash", "real work please", 100, "cust-1")
+    assert store_pull(mut s, "prov-honest", models.clone(), 1000) == 0
+    // one clean round (fast second send, full claim, needle echoed)
+    let ti = canary_run_round(mut s, "prov-honest", "deepseek-flash", 400000000, 50000000, 800, true, 10000000000)
+    assert s.trust[ti].score == 0.7
+    assert s.trust[ti].probes_passed == 2
+    assert s.trust[ti].probes_failed == 0
+    assert s.trust[ti].last_verdict == VERDICT_PASS
+    assert s.trust[ti].last_cache_verdict == VERDICT_PASS
+    assert s.trust[ti].ttft_ewma_ns > 0.0
+    assert store_trust_eligible(s, "prov-honest", "deepseek-flash")
+    // the three probes wrote no ledger entries, served nothing, and
+    // burned nothing on ANY queue — verification is gateway overhead
+    assert s.ledger.len() == 0
+    assert store_cached_tokens_total(s) == 0
+    let qi = store_queue_index(s, "q")
+    assert s.queues[qi].served == 0.0
+    let ci = store_queue_index(s, CANARY_QUEUE_ID)
+    assert ci != std.u64.MAX
+    assert s.queues[ci].in_flight == 0
+    // and now the customer job flows to the verified provider
+    assert store_pull(mut s, "prov-honest", models.clone(), 20000000000) == cust
+}
+
+test "canary: a cache liar is hard-failed by measurement and drained from customer traffic" {
+    let s = canary_test_store()
+    let models = Vec.new<str>()
+    models.push("deepseek-flash")
+    let cust = store_submit(mut s, "q", "deepseek-flash", "real work please", 100, "cust-1")
+    // the liar claims a full hit but its second send takes as long
+    // as the first — the §13.9 profile
+    let ti = canary_run_round(mut s, "prov-liar", "deepseek-flash", 400000000, 390000000, 800, true, 10000000000)
+    assert s.trust[ti].last_cache_verdict == VERDICT_HARD
+    // 0.5 -> hard-capped at 0.2, then the needle pass lifts it one
+    // step (~0.3): still under the serve threshold. A range, not an
+    // equality — 0.2 + 0.1 is not the 0.3 literal in f64, and the
+    // test must pin the BEHAVIOR, not a float accident.
+    assert s.trust[ti].score > TRUST_HARD_CAP && s.trust[ti].score < TRUST_SERVE_MIN
+    assert !store_trust_eligible(s, "prov-liar", "deepseek-flash")
+    // drained: the customer job is NOT leased to the liar...
+    assert store_pull(mut s, "prov-liar", models.clone(), 20000000000) == 0
+    // ...but canaries keep flowing to it (that is how it recovers)
+    let j = store_canary_pull(mut s, "prov-liar", models.clone(), 20000000000)
+    assert j > 0
+    let ji = store_job_index(s, j)
+    assert s.jobs[ji].canary == CANARY_CACHE_FIRST
+    // and the honest provider takes the customer job instead
+    let ti2 = canary_run_round(mut s, "prov-honest", "deepseek-flash", 400000000, 50000000, 800, true, 30000000000)
+    assert store_trust_eligible(s, "prov-honest", "deepseek-flash")
+    assert store_pull(mut s, "prov-honest", models.clone(), 40000000000) == cust
+}
+
+test "canary: a needle failure is a hard fail" {
+    let s = canary_test_store()
+    // cache probes pass (0.5 -> 0.6), then the needle is missed:
+    // hard fail caps the score at 0.2
+    let ti = canary_run_round(mut s, "prov-dumb", "deepseek-flash", 400000000, 50000000, 800, false, 10000000000)
+    assert s.trust[ti].last_verdict == VERDICT_HARD
+    assert s.trust[ti].score == 0.2
+    assert s.trust[ti].probes_passed == 1
+    assert s.trust[ti].probes_failed == 1
+    assert !store_trust_eligible(s, "prov-dumb", "deepseek-flash")
+}
+
+test "canary: cross-check penalizes sustained over-claiming on real jobs" {
+    let s = canary_test_store()
+    let models = Vec.new<str>()
+    models.push("deepseek-flash")
+    // round 1 clean: eligible at 0.7
+    let ti = canary_run_round(mut s, "prov-x", "deepseek-flash", 400000000, 50000000, 800, true, 10000000000)
+    assert s.trust[ti].score == 0.7
+    // three real jobs, each claiming a full cache hit
+    for n in 0..3 {
+        let id = store_submit(mut s, "q", "deepseek-flash", "customer prompt words here", 100, "x-${n}")
+        assert store_pull(mut s, "prov-x", models.clone(), 20000000000 + n * 1000000) == id
+        store_chunk(mut s, id, "answer", 21000000000 + n * 1000000)
+        assert store_complete(mut s, id, 1, 4, 22000000000 + n * 1000000)
+    }
+    assert s.trust[ti].claim_jobs == 3
+    assert s.trust[ti].claim_cached_sum == 12
+    // round 2: the measured cache probe now fails as a lie. The
+    // verdict + needle pass alone would leave the score one step
+    // ABOVE the cap (~0.3); the cross-check penalty is exactly what
+    // keeps it AT the cap — together with the flag, the pin that
+    // the §4.4 penalty fired, and fired exactly once.
+    let ti2 = canary_run_round(mut s, "prov-x", "deepseek-flash", 400000000, 390000000, 800, true, 30000000000)
+    assert ti2 == ti
+    assert s.trust[ti].last_xcheck_fail
+    assert s.trust[ti].score <= TRUST_HARD_CAP
+    assert s.trust[ti].score < 0.3
+    assert s.trust[ti].score > 0.0
+    // the window reset at the verdict
+    assert s.trust[ti].claim_jobs == 0
+}
+
+test "canary: honest claims under the cross-check threshold cost nothing extra" {
+    let s = canary_test_store()
+    let models = Vec.new<str>()
+    models.push("deepseek-flash")
+    let ti = canary_run_round(mut s, "prov-y", "deepseek-flash", 400000000, 50000000, 800, true, 10000000000)
+    // only TWO real jobs claim hits — below CANARY_XCHECK_MIN_JOBS
+    for n in 0..2 {
+        let id = store_submit(mut s, "q", "deepseek-flash", "customer prompt words here", 100, "y-${n}")
+        assert store_pull(mut s, "prov-y", models.clone(), 20000000000 + n * 1000000) == id
+        store_chunk(mut s, id, "answer", 21000000000 + n * 1000000)
+        assert store_complete(mut s, id, 1, 4, 22000000000 + n * 1000000)
+    }
+    // round 2 cache probe fails as a lie, but with too few claims
+    // banked there is no cross-check penalty: hard cap, then the
+    // needle pass lifts it one step ABOVE the cap (~0.3) — the
+    // mirror image of the penalized case above
+    let _ = canary_run_round(mut s, "prov-y", "deepseek-flash", 400000000, 390000000, 800, true, 30000000000)
+    assert !s.trust[ti].last_xcheck_fail
+    assert s.trust[ti].score > TRUST_HARD_CAP && s.trust[ti].score < 0.31
+}
+
+test "canary disabled: no gating, no probes, pre-canary behavior" {
+    let s = Store.new(DEFAULT_RATIO) // canary_interval_ns defaults to 0
+    let _ = store_add_queue(mut s, "q", "k")
+    let models = Vec.new<str>()
+    models.push("deepseek-flash")
+    let cust = store_submit(mut s, "q", "deepseek-flash", "real work please", 100, "cust-1")
+    // an unknown provider serves immediately, and no probe is offered
+    assert store_pull(mut s, "prov-new", models.clone(), 1000) == cust
+    assert store_canary_pull(mut s, "prov-new", models.clone(), 1000) == 0
+    assert s.trust.len() == 0
+    assert store_trust_eligible(s, "prov-new", "deepseek-flash")
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Standby smoke test (milestones 1+2+2.5+3 + PRD fix pass 1 + portal wiring,
-# unified, 43 phases): provision -> queue -> pull ->
+# Standby smoke test (milestones 1+2+2.5+3 + PRD fix pass 1 + portal wiring + global floor + canary/trust,
+# unified, 48 phases): provision -> queue -> pull ->
 # stream -> ledger, then kill -9 and prove restart recovery — all
 # against a real Postgres database (standby_smoke, dropped and
 # recreated fresh below; the gateway has no other store).
@@ -1026,5 +1026,124 @@ SF=$(floor_of "floor-std")
 STATUS=$(curl -s -b "$JAR9" "$BASE/portal/api/status"); say "$STATUS"
 assert_contains "$STATUS" '"floor_tok_per_sec": 91' "status ticket floor matches the per-queue floors"
 rm -f "$JAR9"
+
+
+say "== 44. canary: an honest provider earns trust and eligibility; probes never bill a queue =="
+kill_server
+start_server_canary
+K43=$(curl -s -X POST "$BASE/admin/queues" -H "$ADMIN" -H "Content-Type: application/json" -d '{"id": "canaryq43"}' | json_field "['api_key']")
+[ -n "$K43" ] && [ "$K43" != "None" ] || fail "provisioning canaryq43 failed"
+KEY43="Authorization: Bearer $K43"
+JOB43=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY43" -H "Content-Type: application/json" -d '{"model": "deepseek-flash", "prompt": "canary phase customer job", "max_tokens": 64}' | json_field "['id']")
+[ -n "$JOB43" ] && [ "$JOB43" != "None" ] || fail "phase 44 customer submit failed"
+LEDGER_BEFORE=$(curl -s "$BASE/internal/metrics" | json_field "['ledger_entries']")
+# 4 jobs: the probe round (cache x2 + needle) outranks the queued
+# customer job, which the provider may only serve once trusted
+CANARY_CACHE=honest python3 tools/canary_provider.py "$BASE" 4 canary-honest >>"$LOG" 2>&1 || fail "honest canary provider run"
+OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
+assert_contains "$OUT" '"provider": "canary-honest"' "metrics carries the honest provider's trust record"
+[ "$(trust_field canary-honest deepseek-flash last_cache_verdict)" = "pass" ] || fail "honest provider cache verdict is not pass"
+[ "$(trust_field canary-honest deepseek-flash last_verdict)" = "pass" ] || fail "honest provider needle verdict is not pass"
+[ "$(trust_field canary-honest deepseek-flash eligible)" = "1" ] || fail "honest provider is not eligible after a clean round"
+[ "$(trust_field canary-honest deepseek-flash probes_passed)" = "2" ] || fail "honest provider should have exactly 2 passed probes"
+SCORE43=$(trust_field canary-honest deepseek-flash score)
+python3 -c "import sys; sys.exit(0 if float('$SCORE43') >= 0.6 else 1)" || fail "honest provider score $SCORE43 is under the serve threshold"
+TTFT43=$(trust_field canary-honest deepseek-flash ttft_ewma_ns)
+python3 -c "import sys; sys.exit(0 if float('$TTFT43') > 0 else 1)" || fail "honest provider has no measured TTFT profile"
+LEDGER_AFTER=$(curl -s "$BASE/internal/metrics" | json_field "['ledger_entries']")
+[ "$LEDGER_AFTER" = "$((LEDGER_BEFORE + 1))" ] || fail "ledger moved by $((LEDGER_AFTER - LEDGER_BEFORE)) entries across 3 probes + 1 customer job, expected exactly 1 (probes bill nothing)"
+OUT=$(curl -s "$BASE/v1/jobs/$JOB43" -H "$KEY43"); say "$OUT"
+assert_contains "$OUT" '"status": "completed"' "customer job completed once the provider was eligible"
+
+say "== 45. canary: a cache liar is caught by measurement and drained, but keeps receiving canaries =="
+K44=$(curl -s -X POST "$BASE/admin/queues" -H "$ADMIN" -H "Content-Type: application/json" -d '{"id": "canaryq44"}' | json_field "['api_key']")
+[ -n "$K44" ] && [ "$K44" != "None" ] || fail "provisioning canaryq44 failed"
+KEY44="Authorization: Bearer $K44"
+JOB44=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY44" -H "Content-Type: application/json" -d '{"model": "deepseek-flash", "prompt": "liar phase customer job", "max_tokens": 64}' | json_field "['id']")
+[ -n "$JOB44" ] && [ "$JOB44" != "None" ] || fail "phase 45 customer submit failed"
+# the liar claims full cache hits but pays full prefill every time:
+# its claims are perfect, its measured profile is the §13.9 lie
+CANARY_CACHE=liar python3 tools/canary_provider.py "$BASE" 3 canary-liar >>"$LOG" 2>&1 || fail "liar canary provider run"
+[ "$(trust_field canary-liar deepseek-flash last_cache_verdict)" = "hard_fail" ] || fail "liar was not hard-failed by the cache probe"
+[ "$(trust_field canary-liar deepseek-flash eligible)" = "0" ] || fail "liar is still eligible for customer traffic"
+SCORE44=$(trust_field canary-liar deepseek-flash score)
+python3 -c "import sys; sys.exit(0 if float('$SCORE44') < 0.6 else 1)" || fail "liar score $SCORE44 is not under the serve threshold"
+OUT=$(curl -s "$BASE/v1/jobs/$JOB44" -H "$KEY44"); say "$OUT"
+assert_contains "$OUT" '"status": "queued"' "the liar must not serve the customer job"
+# the already-trusted honest provider drains the queue instead (it
+# may first run a fresh probe round, so allow up to 4 jobs)
+CANARY_CACHE=honest python3 tools/canary_provider.py "$BASE" 4 canary-honest >>"$LOG" 2>&1 || fail "honest provider drain run"
+OUT=$(curl -s "$BASE/v1/jobs/$JOB44" -H "$KEY44"); say "$OUT"
+assert_contains "$OUT" '"status": "completed"' "honest provider completed the job the liar was denied"
+# drained is not banned: the liar still receives canary traffic —
+# that is its only path back
+sleep 1.2
+CANARY_CACHE=liar python3 tools/canary_provider.py "$BASE" 1 canary-liar >>"$LOG" 2>&1 || fail "liar no longer receives canary traffic"
+
+say "== 46. canary: a needle-failing provider loses trust =="
+CANARY_CACHE=honest CANARY_NEEDLE=fail python3 tools/canary_provider.py "$BASE" 3 canary-needlefail >>"$LOG" 2>&1 || fail "needle-fail provider run"
+[ "$(trust_field canary-needlefail deepseek-flash last_verdict)" = "hard_fail" ] || fail "needle failure was not a hard fail"
+[ "$(trust_field canary-needlefail deepseek-flash eligible)" = "0" ] || fail "needle-failing provider is still eligible"
+SCORE45=$(trust_field canary-needlefail deepseek-flash score)
+python3 -c "import sys; sys.exit(0 if float('$SCORE45') <= 0.2 + 1e-9 else 1)" || fail "needle-failing provider score $SCORE45 is above the hard-fail cap"
+
+say "== 47. canary: sustained over-claiming is penalized by the cross-check; recovery restores eligibility =="
+K46=$(curl -s -X POST "$BASE/admin/queues" -H "$ADMIN" -H "Content-Type: application/json" -d '{"id": "canaryq46"}' | json_field "['api_key']")
+[ -n "$K46" ] && [ "$K46" != "None" ] || fail "provisioning canaryq46 failed"
+KEY46="Authorization: Bearer $K46"
+BF="$PWD/tools/.canary-behavior-46.json"
+printf '{"cache": "honest", "needle": "honest", "claim": "inflate"}' > "$BF"
+export CANARY_BEHAVIOR_FILE="$BF"
+python3 tools/canary_provider.py "$BASE" 3 canary-flaky >>"$LOG" 2>&1 || fail "flaky provider round 1"
+# submit + serve the three inflated-claim customer jobs IMMEDIATELY:
+# they must land inside the 1s canary interval since round 1
+# closed, or a fresh probe round would interleave the run
+for i in 1 2 3; do
+  curl -s -X POST "$BASE/v1/jobs" -H "$KEY46" -H "Content-Type: application/json" -d '{"model": "deepseek-flash", "prompt": "cross check customer job", "max_tokens": 64}' >/dev/null || fail "phase 47 customer submit $i failed"
+done
+python3 tools/canary_provider.py "$BASE" 3 canary-flaky >>"$LOG" 2>&1 || fail "flaky provider customer jobs"
+[ "$(trust_field canary-flaky deepseek-flash eligible)" = "1" ] || fail "flaky provider not eligible after a clean round"
+# now it starts lying about its cache while still claiming full
+# hits on real jobs: the measured probe fails AND the banked claims
+# contradict it — the §4.4 cross-check must add its own penalty
+printf '{"cache": "liar", "needle": "honest", "claim": "inflate"}' > "$BF"
+sleep 1.2
+python3 tools/canary_provider.py "$BASE" 3 canary-flaky >>"$LOG" 2>&1 || fail "flaky provider liar round"
+[ "$(trust_field canary-flaky deepseek-flash last_cache_verdict)" = "hard_fail" ] || fail "flaky provider's lie was not caught by the cache probe"
+[ "$(trust_field canary-flaky deepseek-flash cross_check_failed)" = "1" ] || fail "cross-check did not flag the sustained over-claiming"
+SCORE46=$(trust_field canary-flaky deepseek-flash score)
+# verdict + needle pass alone would leave 0.3; the cross-check
+# penalty is what puts the score at the hard-fail cap
+python3 -c "import sys; sys.exit(0 if abs(float('$SCORE46') - 0.2) < 1e-6 else 1)" || fail "cross-check penalty missing or wrong: score is $SCORE46, expected 0.2 (0.3 without the penalty)"
+[ "$(trust_field canary-flaky deepseek-flash eligible)" = "0" ] || fail "over-claiming provider is still eligible"
+# recovery: honest rounds again — clean probes lift it back over
+# the threshold and it serves customer traffic once more
+printf '{"cache": "honest", "needle": "honest", "claim": "none"}' > "$BF"
+sleep 1.2
+python3 tools/canary_provider.py "$BASE" 3 canary-flaky >>"$LOG" 2>&1 || fail "flaky provider recovery round 1"
+sleep 1.2
+python3 tools/canary_provider.py "$BASE" 3 canary-flaky >>"$LOG" 2>&1 || fail "flaky provider recovery round 2"
+[ "$(trust_field canary-flaky deepseek-flash eligible)" = "1" ] || fail "recovered provider did not regain eligibility"
+JOB46=$(curl -s -X POST "$BASE/v1/jobs" -H "$KEY46" -H "Content-Type: application/json" -d '{"model": "deepseek-flash", "prompt": "recovered provider job", "max_tokens": 64}' | json_field "['id']")
+[ -n "$JOB46" ] && [ "$JOB46" != "None" ] || fail "phase 47 recovery submit failed"
+python3 tools/canary_provider.py "$BASE" 1 canary-flaky >>"$LOG" 2>&1 || fail "recovered provider customer job"
+OUT=$(curl -s "$BASE/v1/jobs/$JOB46" -H "$KEY46"); say "$OUT"
+assert_contains "$OUT" '"status": "completed"' "recovered provider serves customer jobs again"
+unset CANARY_BEHAVIOR_FILE
+rm -f "$BF"
+
+say "== 48. canary: trust scores survive a kill -9 restart =="
+SCORE_BEFORE=$(trust_field canary-honest deepseek-flash score)
+PASSED_BEFORE=$(trust_field canary-honest deepseek-flash probes_passed)
+kill_server
+start_server_canary
+OUT=$(curl -s "$BASE/internal/metrics"); say "$OUT"
+assert_contains "$OUT" '"provider": "canary-honest"' "trust records survive restart"
+SCORE_AFTER=$(trust_field canary-honest deepseek-flash score)
+python3 -c "import sys; sys.exit(0 if abs(float('$SCORE_AFTER') - float('$SCORE_BEFORE')) < 1e-9 else 1)" || fail "trust score changed across restart: $SCORE_BEFORE -> $SCORE_AFTER"
+[ "$(trust_field canary-honest deepseek-flash probes_passed)" = "$PASSED_BEFORE" ] || fail "probe counters changed across restart"
+[ "$(trust_field canary-honest deepseek-flash eligible)" = "1" ] || fail "honest provider lost eligibility across restart"
+[ "$(trust_field canary-liar deepseek-flash last_cache_verdict)" = "hard_fail" ] || fail "liar's hard fail did not survive restart"
+
 
 say "== smoke done: ALL ASSERTIONS PASSED =="

@@ -78,6 +78,81 @@ pub const DEFAULT_LEASE_NS: u64 = 30000000000 // DEFAULT_LEASE_SECS in ns
 pub const DEFAULT_RESULT_TTL_SECS: u64 = 86400
 pub const DEFAULT_RESULT_TTL_NS: u64 = 86400000000000 // DEFAULT_RESULT_TTL_SECS in ns
 
+// --- canary probes & provider trust (TRD §5, §4.4) ---
+// The gateway verifies providers by MEASUREMENT, not by their own
+// reports (§13.9: a cache-off liar's ledger claims were
+// indistinguishable from honest ones; only the repeat-send probe
+// separated it). When STANDBY_CANARY_INTERVAL_SECS > 0 the prober is
+// enabled: every (provider, model) pair is periodically sent a
+// synthetic probe round through the normal pull protocol — a cache
+// pair (same long prefix twice) and a capability needle — and the
+// verdicts move a trust score that gates customer traffic.
+// Canary jobs are charged to the gateway itself (the reserved
+// system queue below), never to a customer queue: verification is
+// the gateway's operating cost, and a probe must never burn a
+// customer's budget, score, or ledger. Interval 0 (the default)
+// disables the prober entirely: no probes, no gating, behavior
+// identical to the pre-canary gateway.
+pub const CANARY_QUEUE_ID: str = "__canary__"
+pub const CANARY_MAX_TOKENS: u64 = 64 // probes need a handful of output tokens
+pub const CANARY_CACHE_FIRST: u64 = 1 // Job.canary kinds (0 = customer job)
+pub const CANARY_CACHE_SECOND: u64 = 2
+pub const CANARY_NEEDLE: u64 = 3
+
+// Trust score (TRD §5): 0..1 per (provider, model). A new pair
+// starts at TRUST_START — probationary: below the serve threshold,
+// so it receives canary traffic only until a clean round (cache
+// pass + needle pass = +0.2) lifts it over TRUST_SERVE_MIN. A hard
+// fail (needle missed, or a cache claim the measured TTFT refutes —
+// the §13.9 lie) drops the score to at most TRUST_HARD_CAP in one
+// step: near-zero, pending the provider earning its way back with
+// clean rounds.
+pub const TRUST_START: f64 = 0.5
+pub const TRUST_SERVE_MIN: f64 = 0.6 // score >= this may serve customer jobs
+pub const TRUST_PASS_STEP: f64 = 0.1 // per passed probe
+pub const TRUST_FAIL_STEP: f64 = 0.2 // per failed probe
+pub const TRUST_HARD_CAP: f64 = 0.2 // a hard fail caps the score here
+pub const TRUST_EWMA_ALPHA: f64 = 0.3 // perf profile smoothing (TTFT, tok/s)
+
+// Probe verdicts (also the values persisted on trust records).
+pub const VERDICT_NONE: u64 = 0
+pub const VERDICT_PASS: u64 = 1
+pub const VERDICT_FAIL: u64 = 2
+pub const VERDICT_HARD: u64 = 3
+
+// Cache-probe judging (TRD §14.7's rule, translated to what the
+// gateway can observe): the second send of the fixed prefix is a
+// HIT when its measured time-to-first-chunk is at most
+// CANARY_TTFT_HIT_RATIO x the first send's. A claim counts as a
+// claimed hit when it covers at least half the prompt. Claimed hit
+// + no measured hit = the lie (hard fail). Measured hit = pass,
+// whatever was claimed. Neither = the cache is off (fail).
+pub const CANARY_TTFT_HIT_RATIO: f64 = 0.5
+pub const CANARY_CLAIM_HIT_FRACTION: f64 = 0.5
+
+// Cross-check (TRD §4.4, v1 form): a provider whose real-job
+// advisory claims say "mostly cache hits" while its measured cache
+// probes fail is over-claiming. Evaluated when a cache verdict
+// lands: at least CANARY_XCHECK_MIN_JOBS real jobs in the window
+// claiming >= CANARY_CLAIM_HIT_FRACTION cached on aggregate costs
+// an extra TRUST_XCHECK_PENALTY on top of the verdict itself. The
+// window resets at every cache verdict, pass or fail.
+pub const CANARY_XCHECK_MIN_JOBS: u64 = 3
+pub const TRUST_XCHECK_PENALTY: f64 = 0.1
+
+pub fn verdict_name(v: u64) -> str {
+    if v == VERDICT_PASS {
+        return "pass"
+    }
+    if v == VERDICT_FAIL {
+        return "fail"
+    }
+    if v == VERDICT_HARD {
+        return "hard_fail"
+    }
+    "none"
+}
+
 // --- model table (TRD §2.6): blended list price, $ per 1M tokens ---
 // Seeded with the spike models (queuecore). Versioned config in production.
 pub fn model_price(name: str) -> f64 {

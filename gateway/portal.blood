@@ -256,7 +256,20 @@ fn portal_status_json(s: Store, user_id: u64, now_ns: u64) -> str {
     } else {
         out.push_str("${round_u64(median / 1000000000.0)}")
     }
-    out.push_str(", \"queues\": ${mine.len()}}")
+    out.push_str(", \"queues\": ${mine.len()}")
+    // Provider trust summary (TRD §5, additive): how many
+    // (provider, model) pairs the canary prober tracks and how many
+    // currently clear the serve threshold. Counts only — no budget
+    // dollars, per the portal's customer-language rule. The portal's
+    // dashboard does not read this field yet; it is here for the
+    // status surface and future display.
+    let eligible: u64 = 0
+    for ti in 0..s.trust.len() {
+        if store_trust_eligible(s, s.trust[ti].provider_id, s.trust[ti].model) {
+            eligible += 1
+        }
+    }
+    out.push_str(", \"trust\": {\"tracked\": ${s.trust.len()}, \"eligible\": ${eligible}}}")
     out.to_str() ?? "{}"
 }
 
