@@ -129,6 +129,49 @@ pub struct Deposit {
     sub_period_end: u64, // the subscription's current period end, unix seconds (0 = unknown)
 }
 
+// ---------- trials (free trial, Lundin 2027-01-02) ----------
+
+// One free trial: a Stripe subscription in `trialing` status (7-day
+// Stripe trial on the tier price, payment method collected up front
+// by Checkout in subscription mode) and the TRIAL queue it
+// provisioned. A trial is NOT a deposit: no $50 changes hands, and
+// the record is born from a subscription-mode checkout session, not
+// the deposit product. The subscription-lifecycle machinery is
+// shared in spirit (status verbatim, seen-event idempotency,
+// delete revokes) but the records are separate: a deposit's
+// subscription comes from the operator conversion seam, a trial's
+// exists from the first webhook.
+//
+// Trial accounting is SEPARATE by construction: while the trial is
+// active (or suspended at the cap), completions accumulate `used`
+// (weighted tokens) and `value` (list $) HERE — never in the queue's
+// served/budget, never in the ledger, so trial service can neither
+// draw a paying queue's budget nor enter the provider pool split.
+// Trial cost is a marketing expense, reported as its own line in
+// /internal/metrics. The moment the trial converts, the queue
+// becomes a normal paying queue and completions take the normal
+// path; `used`/`value` freeze as the trial's historical totals.
+pub struct Trial {
+    event_id: str, // the checkout.session.completed event id (seen marker)
+    session_id: str, // checkout session id (cs_...)
+    sub_id: str, // Stripe subscription id (sub_...) — the record's key
+    queue_id: str, // the trial queue this subscription provisioned
+    email: str, // customer email from the checkout session
+    customer_id: str, // the checkout session's customer (cus_...)
+    user_ref: str, // client_reference_id: the portal user id when signup began in the portal ("" otherwise)
+    status: str, // Stripe subscription status, verbatim ("" until customer.subscription.created syncs it)
+    trial_end: u64, // the Stripe trial end, unix seconds (0 = not yet synced)
+    period_end: u64, // the subscription's current period end, unix seconds (0 = unknown)
+    state: u64, // TRIAL_ACTIVE / TRIAL_SUSPENDED / TRIAL_CONVERTED / TRIAL_ENDED (config.blood)
+    used: f64, // weighted tokens served under the trial — the cap meter
+    value: f64, // list $ value of trial service (marketing cost view; never a budget)
+    conv_requested: bool, // conversion asked for (cap hit, or the operator forced it early)
+    conv_reason: str, // "cap" | "manual" | ""
+    cancel_requested: bool, // the customer (or operator) asked to cancel; the operator seam performs it in Stripe
+    reminded_cap: bool, // the 80%-of-cap reminder has been written (exactly once)
+    reminded_day5: bool, // the day-5 reminder has been written (exactly once)
+}
+
 // ---------- providers ----------
 
 pub struct Provider {
@@ -182,6 +225,8 @@ pub struct Store {
     ledger: Vec<LedgerEntry>,
     reports: Vec<ReportTotal>,
     deposits: Vec<Deposit>,
+    trials: Vec<Trial>,
+    trial_cap: f64, // weighted-token cap per trial (config TRIAL_TOKEN_CAP_DEFAULT; STANDBY_TRIAL_TOKEN_CAP overrides at boot). Runtime config, like the lease — the cap in force is an operator knob, not history.
     stripe_events: Vec<str>, // processed Stripe event ids (idempotency)
     providers: Vec<Provider>,
     window: Vec<f64>, // flat ring buffers: queue_index * FLOOR_WINDOW + slot
@@ -216,6 +261,8 @@ pub fn Store.new(ratio: f64) -> Store {
         ledger: Vec.new<LedgerEntry>(),
         reports: Vec.new<ReportTotal>(),
         deposits: Vec.new<Deposit>(),
+        trials: Vec.new<Trial>(),
+        trial_cap: TRIAL_TOKEN_CAP_DEFAULT,
         stripe_events: Vec.new<str>(),
         providers: Vec.new<Provider>(),
         window: Vec.new<f64>(),
@@ -498,7 +545,33 @@ fn model_wanted(models: Vec<str>, name: str) -> bool {
 // Floor tier first: queues below their trailing-window floor entitlement,
 // ordered by least trailing served value (max-min fairness). Burst tier:
 // priority score x aging. Returns the job id, or 0 if nothing dispatchable.
+//
+// TRIAL queues are the LOWEST priority in the system — below even the
+// maintenance tier of paying queues (free trial, Lundin 2027-01-02):
+// the scheduler runs in two passes over the same candidate rules.
+// Pass 1 considers paying work only (any queue with no trial record,
+// plus CONVERTED trial queues, which ARE paying queues now); a trial
+// job is dispatched in pass 2 only when pass 1 found nothing
+// dispatchable at all — so a paying job submitted AFTER a trial job
+// is still served first, and trial service consumes only capacity
+// that would otherwise idle. Jobs on SUSPENDED (cap hit, conversion
+// pending) or ENDED trial queues dispatch in NEITHER pass: suspended
+// work waits for the conversion that turns it into paying work, and
+// ended work never runs.
 pub fn store_pull(mut s: Store, provider_id: str, models: Vec<str>, now_ns: u64) -> u64 {
+    let id = store_pull_pass(mut s, provider_id, models.clone(), now_ns, false)
+    if id > 0 {
+        return id
+    }
+    store_pull_pass(mut s, provider_id, models, now_ns, true)
+}
+
+// One scheduler pass. trial_pass=false: paying jobs only, floor/burst
+// ordering as documented on store_pull. trial_pass=true: ACTIVE trial
+// queues' jobs only, oldest first, gated on the trial still being
+// under its weighted-token cap (the completion path enforces the cap
+// itself; this gate just stops new dispatches once it is reached).
+fn store_pull_pass(mut s: Store, provider_id: str, models: Vec<str>, now_ns: u64, trial_pass: bool) -> u64 {
     let best: u64 = std.u64.MAX
     let best_floor: f64 = 0.0
     let best_second: f64 = 0.0
@@ -521,11 +594,40 @@ pub fn store_pull(mut s: Store, provider_id: str, models: Vec<str>, now_ns: u64)
         if qi == std.u64.MAX {
             continue
         }
+        // Trial classification of this job's queue (see store_pull):
+        // ACTIVE trial queues are trial-class; SUSPENDED / ENDED
+        // trial queues dispatch nothing; anything else (no record,
+        // or a CONVERTED trial) is paying-class.
+        let tqi = store_trial_index_by_queue(s, s.jobs[ji].queue_id)
+        let tstate: u64 = if tqi == std.u64.MAX { 0 } else { s.trials[tqi].state }
+        if trial_pass {
+            if tstate != TRIAL_ACTIVE {
+                continue
+            }
+            if s.trials[tqi].used >= s.trial_cap {
+                continue // at the cap: no new trial dispatch, ever
+            }
+            if s.queues[qi].in_flight >= CONCURRENCY_CAP {
+                continue
+            }
+        } else {
+            if tstate == TRIAL_ACTIVE || tstate == TRIAL_SUSPENDED || tstate == TRIAL_ENDED {
+                continue
+            }
+        }
         if !store_trust_eligible(s, provider_id, s.jobs[ji].model) {
             // Trust gate (TRD §5): with the prober enabled, a
             // provider below the serve threshold for this model gets
             // canary traffic only, however good the job looks.
             continue
+        }
+        if trial_pass {
+            // Trial ordering is plain FIFO: the first dispatchable
+            // trial job in submission order wins. Trial queues have
+            // no floor entitlement and no score to order by — their
+            // priority is "after all paying work", full stop.
+            best = ji
+            break
         }
         if store_tranche(s, qi, s.jobs[ji]) == 2 {
             continue
@@ -557,9 +659,15 @@ pub fn store_pull(mut s: Store, provider_id: str, models: Vec<str>, now_ns: u64)
         return 0
     }
     let qi = store_queue_index(s, s.jobs[best].queue_id)
-    let tranche = store_tranche(s, qi, s.jobs[best])
-    if tranche == 1 {
-        s.queues[qi].maint_bucket -= model_value(s.jobs[best].model, s.jobs[best].prompt_tokens + s.jobs[best].max_tokens)
+    if !trial_pass {
+        // Paying dispatch draws against the tranches (maintenance
+        // deduction included). Trial dispatch draws against NOTHING:
+        // the trial's own token cap is its only budget, enforced in
+        // finalize_complete.
+        let tranche = store_tranche(s, qi, s.jobs[best])
+        if tranche == 1 {
+            s.queues[qi].maint_bucket -= model_value(s.jobs[best].model, s.jobs[best].prompt_tokens + s.jobs[best].max_tokens)
+        }
     }
     s.jobs[best].state = JOB_RUNNING
     s.jobs[best].provider_id = provider_id.clone()
@@ -663,6 +771,37 @@ fn finalize_complete(mut s: Store, ji: u64, reported_tokens: u64, cached_eff: u6
     s.jobs[ji].lease_until_ns = 0
     s.jobs[ji].prompt = "" // content served; never retained past the job's life (TRD §6)
     s.jobs[ji].state = JOB_DONE
+    if qi != std.u64.MAX {
+        let ti = store_trial_index_by_queue(s, job_queue)
+        if ti != std.u64.MAX && s.trials[ti].state != TRIAL_CONVERTED {
+            // TRIAL accounting (free trial): the completion counts
+            // against the trial's weighted-token cap and NOTHING
+            // else — no ledger entry, no served/budget movement, no
+            // score burn, no provider report total. Trial service is
+            // a marketing expense on its own line (Trial.used /
+            // Trial.value), never a draw on any paying budget and
+            // never part of the provider pool split. The job itself
+            // still counts as done (jobs_done is a count, not money).
+            s.queues[qi].in_flight -= 1
+            s.queues[qi].jobs_done += 1
+            s.trials[ti].used += weighted
+            s.trials[ti].value += value
+            if s.trials[ti].state == TRIAL_ACTIVE && s.trials[ti].used >= s.trial_cap {
+                // THE CAP (Lundin, 2027-01-02): "If you hit the cap
+                // before the 7 days is up your trial ends and
+                // subscription starts." The trial suspends NOW — no
+                // further dispatch (the scheduler passes skip it, the
+                // submit gate refuses) — and conversion is requested:
+                // the operator seam ends the Stripe trial, the first
+                // invoice.paid flips the record to CONVERTED, and the
+                // queue resumes as a normal paying queue.
+                s.trials[ti].state = TRIAL_SUSPENDED
+                s.trials[ti].conv_requested = true
+                s.trials[ti].conv_reason = "cap"
+            }
+            return true
+        }
+    }
     if qi != std.u64.MAX {
         s.queues[qi].in_flight -= 1
         s.queues[qi].served += value
@@ -883,6 +1022,250 @@ pub fn store_record_sub_event(mut s: Store, event_id: str, sub_id: str, status: 
     di
 }
 
+// ---------- trial state (free trial, Lundin 2027-01-02) ----------
+
+// Find a trial by the queue it provisioned. MAX when the queue is
+// not a trial queue (the common case — every paying queue).
+pub fn store_trial_index_by_queue(s: Store, queue_id: str) -> u64 {
+    if queue_id.len() == 0 {
+        return std.u64.MAX
+    }
+    for i in 0..s.trials.len() {
+        if s.trials[i].queue_id == queue_id {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+// Find a trial by its Stripe subscription id (the lifecycle
+// webhooks' handle). MAX when the subscription is not a trial's —
+// the caller then falls through to the deposit lifecycle.
+pub fn store_trial_by_sub(s: Store, sub_id: str) -> u64 {
+    if sub_id.len() == 0 {
+        return std.u64.MAX
+    }
+    for i in 0..s.trials.len() {
+        if s.trials[i].sub_id == sub_id {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+// ONE TRIAL PER IDENTITY: has this identity already had its trial?
+// The identifiers are the ones the records carry: the Stripe
+// customer, the checkout email, and the portal user id
+// (client_reference_id) when signup began in the portal. ANY prior
+// trial record matching ANY known identifier counts — including a
+// cancelled or failed one: the free trial is once per identity,
+// not once per successful conversion. Empty identifiers never match
+// (an anonymous checkout cannot block a stranger, nor be blocked).
+pub fn store_trial_identity_used(s: Store, customer_id: str, email: str, user_ref: str) -> bool {
+    for i in 0..s.trials.len() {
+        let t = s.trials[i]
+        if customer_id.len() > 0 && t.customer_id == customer_id {
+            return true
+        }
+        if user_ref.len() > 0 && t.user_ref == user_ref {
+            return true
+        }
+        if email.len() > 0 && t.email == email {
+            return true
+        }
+    }
+    false
+}
+
+// Record a trial and provision its queue, as one atomic step (the
+// caller persists ONE trial event; replay reproduces queue + record
+// + seen marker or none). Trials are FOUNDING tier while the cohort
+// is open — the trial subscription bills the founding price, so the
+// queue it converts into carries founding economics, exactly like a
+// deposit queue. Returns the new queue's index, or MAX when the
+// event was already recorded or the queue id is taken.
+pub fn store_record_trial(mut s: Store, move t: Trial, key_hash: str, budget: f64, maint_rate: f64) -> u64 {
+    if store_stripe_seen(s, t.event_id) {
+        return std.u64.MAX
+    }
+    if store_queue_index(s, t.queue_id) != std.u64.MAX {
+        return std.u64.MAX
+    }
+    if store_trial_by_sub(s, t.sub_id) != std.u64.MAX {
+        return std.u64.MAX
+    }
+    let qi = store_add_queue_full(mut s, t.queue_id, key_hash, budget, maint_rate, TIER_FOUNDING, tier_net(TIER_FOUNDING))
+    let event_id = t.event_id.clone()
+    s.trials.push(t)
+    s.stripe_events.push(event_id)
+    qi
+}
+
+// Upsert a whole trial record (event replay + snapshot restore: the
+// trialstate event and the snapshot line both carry the full record,
+// like trust records). The one side effect is derived, not carried:
+// a record that lands in TRIAL_ENDED revokes its queue's key —
+// idempotent, and identical on the live path (whose mutators below
+// revoke directly) and on replay.
+pub fn store_apply_trial(mut s: Store, move t: Trial) {
+    let ti = store_trial_by_sub(s, t.sub_id)
+    let qid = t.queue_id.clone()
+    let ended = t.state == TRIAL_ENDED
+    if ti == std.u64.MAX {
+        s.trials.push(t)
+    } else {
+        s.trials[ti] = t
+    }
+    if ended {
+        let _ = store_revoke_queue(mut s, qid)
+    }
+}
+
+// Sync a trial record from a customer.subscription.* webhook
+// (created / updated / deleted — the caller passes the status
+// verbatim; for deleted that is "canceled"). Empty / zero fields
+// mean "not reported" and never erase a known value, the deposit
+// rule. A cancellation ends the trial: state ENDED + key revoked —
+// a cancelled trial never converts, whatever arrives later. Returns
+// the trial index, or MAX when the subscription is not a trial's.
+pub fn store_trial_note_sub(mut s: Store, sub_id: str, status: str, trial_end: u64, period_end: u64, customer_id: str) -> u64 {
+    let ti = store_trial_by_sub(s, sub_id)
+    if ti == std.u64.MAX {
+        return std.u64.MAX
+    }
+    if status.len() > 0 {
+        s.trials[ti].status = status.clone()
+    }
+    if trial_end > 0 {
+        s.trials[ti].trial_end = trial_end
+    }
+    if period_end > 0 {
+        s.trials[ti].period_end = period_end
+    }
+    if customer_id.len() > 0 {
+        s.trials[ti].customer_id = customer_id.clone()
+    }
+    if s.trials[ti].status == "canceled" && s.trials[ti].state != TRIAL_ENDED {
+        s.trials[ti].state = TRIAL_ENDED
+        let qid = s.trials[ti].queue_id.clone()
+        let _ = store_revoke_queue(mut s, qid)
+    }
+    ti
+}
+
+// Apply an invoice outcome to a trial (invoice.paid /
+// invoice.payment_failed). This is THE conversion moment for both
+// triggers — the cap (the operator seam ended the trial early) and
+// day 7 (Stripe ended it): the first invoice settles, and the trial
+// becomes a paying subscription.
+//   paid   -> state CONVERTED, status "active"; the queue is a
+//             normal paying queue from this completion on.
+//   failed -> the existing past_due flow, unchanged: status flags
+//             "past_due", the state still converts (the subscription
+//             exists and is in Stripe's retry grace), service
+//             continues; only a later subscription.deleted revokes.
+// An ENDED trial (cancelled by the customer) NEVER converts: the
+// event is refused here (MAX) and the caller logs nothing, so the
+// queue stays revoked however many invoice events arrive. Returns
+// the trial index, or MAX when the subscription is not a trial's or
+// the trial has ended.
+pub fn store_trial_note_invoice(mut s: Store, sub_id: str, paid: bool, period_end: u64, customer_id: str) -> u64 {
+    let ti = store_trial_by_sub(s, sub_id)
+    if ti == std.u64.MAX {
+        return std.u64.MAX
+    }
+    if s.trials[ti].state == TRIAL_ENDED {
+        return std.u64.MAX
+    }
+    if period_end > 0 {
+        s.trials[ti].period_end = period_end
+    }
+    if customer_id.len() > 0 {
+        s.trials[ti].customer_id = customer_id.clone()
+    }
+    if paid {
+        s.trials[ti].status = "active"
+        if s.trials[ti].state == TRIAL_ACTIVE || s.trials[ti].state == TRIAL_SUSPENDED {
+            s.trials[ti].state = TRIAL_CONVERTED
+        }
+    } else {
+        s.trials[ti].status = "past_due"
+        if s.trials[ti].state == TRIAL_ACTIVE || s.trials[ti].state == TRIAL_SUSPENDED {
+            s.trials[ti].state = TRIAL_CONVERTED
+        }
+    }
+    ti
+}
+
+// Mark a trial's conversion requested (the admin convert endpoint —
+// the cap path sets the same fields inside finalize_complete). An
+// operator-forced early conversion also suspends the trial: once
+// conversion is asked for, no more free service is served. Returns
+// true when the state changed (the caller persists it).
+pub fn store_trial_mark_convert(mut s: Store, ti: u64, reason: str) -> bool {
+    if ti == std.u64.MAX || s.trials[ti].state == TRIAL_CONVERTED || s.trials[ti].state == TRIAL_ENDED {
+        return false
+    }
+    let changed = !s.trials[ti].conv_requested || s.trials[ti].state == TRIAL_ACTIVE
+    s.trials[ti].conv_requested = true
+    if s.trials[ti].conv_reason.len() == 0 {
+        s.trials[ti].conv_reason = reason.clone()
+    }
+    if s.trials[ti].state == TRIAL_ACTIVE {
+        s.trials[ti].state = TRIAL_SUSPENDED
+    }
+    changed
+}
+
+// Cancel a trial (portal action, or the admin seam): the trial ends
+// NOW — state ENDED, key revoked, cancel requested so the operator
+// seam can delete the subscription in Stripe. A cancelled trial
+// never converts (store_trial_note_invoice refuses ENDED records).
+// Returns true when the state changed.
+pub fn store_trial_cancel(mut s: Store, ti: u64) -> bool {
+    if ti == std.u64.MAX || s.trials[ti].state == TRIAL_ENDED || s.trials[ti].state == TRIAL_CONVERTED {
+        return false
+    }
+    s.trials[ti].state = TRIAL_ENDED
+    s.trials[ti].cancel_requested = true
+    let qid = s.trials[ti].queue_id.clone()
+    let _ = store_revoke_queue(mut s, qid)
+    true
+}
+
+// Trial aggregates for /internal/metrics: counts by state plus the
+// marketing-expense line — total weighted tokens served under
+// trials and their list value. Trial value never enters any queue's
+// served/budget or the provider pool; this is the only place it is
+// summed.
+pub struct TrialTotals {
+    active: u64,
+    suspended: u64,
+    converted: u64,
+    ended: u64,
+    used: f64,
+    value: f64,
+}
+
+pub fn store_trial_totals(s: Store) -> TrialTotals {
+    let out = TrialTotals { active: 0, suspended: 0, converted: 0, ended: 0, used: 0.0, value: 0.0 }
+    for i in 0..s.trials.len() {
+        let t = s.trials[i]
+        if t.state == TRIAL_ACTIVE {
+            out.active += 1
+        } else if t.state == TRIAL_SUSPENDED {
+            out.suspended += 1
+        } else if t.state == TRIAL_CONVERTED {
+            out.converted += 1
+        } else if t.state == TRIAL_ENDED {
+            out.ended += 1
+        }
+        out.used += t.used
+        out.value += t.value
+    }
+    out
+}
+
 // ---------- persistence replay & recovery (milestone 2) ----------
 
 // Replay one recorded pull: lease a specific job to a provider,
@@ -899,7 +1282,12 @@ pub fn store_replay_pull(mut s: Store, job_id: u64, provider_id: str) -> bool {
     if qi == std.u64.MAX {
         return false
     }
-    if store_tranche(s, qi, s.jobs[ji]) == 1 {
+    // Trial pulls draw against nothing (the token cap is the trial's
+    // only budget), so a replayed trial pull deducts no maintenance —
+    // exactly like the live trial pass.
+    let rti = store_trial_index_by_queue(s, s.jobs[ji].queue_id)
+    let rtrial = rti != std.u64.MAX && s.trials[rti].state != TRIAL_CONVERTED
+    if !rtrial && store_tranche(s, qi, s.jobs[ji]) == 1 {
         s.queues[qi].maint_bucket -= model_value(s.jobs[ji].model, s.jobs[ji].prompt_tokens + s.jobs[ji].max_tokens)
     }
     s.jobs[ji].state = JOB_RUNNING
@@ -2473,4 +2861,236 @@ test "canary disabled: no gating, no probes, pre-canary behavior" {
     assert store_canary_pull(mut s, "prov-new", models.clone(), 1000) == 0
     assert s.trust.len() == 0
     assert store_trust_eligible(s, "prov-new", "deepseek-flash")
+}
+
+// ---------- trial tests (free trial, Lundin 2027-01-02) ----------
+
+fn trial_fixture(event_id: str, sub_id: str, queue_id: str, email: str, customer: str, user_ref: str) -> Trial {
+    Trial {
+        event_id: event_id.clone(),
+        session_id: "cs_${sub_id}",
+        sub_id: sub_id.clone(),
+        queue_id: queue_id.clone(),
+        email: email.clone(),
+        customer_id: customer.clone(),
+        user_ref: user_ref.clone(),
+        status: "",
+        trial_end: 0,
+        period_end: 0,
+        state: TRIAL_ACTIVE,
+        used: 0.0,
+        value: 0.0,
+        conv_requested: false,
+        conv_reason: "",
+        cancel_requested: false,
+        reminded_cap: false,
+        reminded_day5: false,
+    }
+}
+
+// Provision a trial queue in a store (founding economics, like the
+// webhook path) and return the trial record's index.
+fn trial_provision(mut s: Store, event_id: str, sub_id: str, queue_id: str, email: str, customer: str, user_ref: str) -> u64 {
+    let t = trial_fixture(event_id, sub_id, queue_id, email, customer, user_ref)
+    let budget = store_budget_tier(TIER_FOUNDING, s.ratio)
+    let maint = store_maint_rate_tier(TIER_FOUNDING)
+    let qi = store_record_trial(mut s, t, "h-${queue_id}", budget, maint)
+    assert qi != std.u64.MAX
+    store_trial_index_by_queue(s, queue_id)
+}
+
+// Submit a job on one queue and run it to completion as a provider,
+// asserting the pull really leased THIS job (the caller arranges for
+// it to be the dispatchable one).
+fn trial_run_job(mut s: Store, queue_id: str, prompt_words: u64, out_tokens: u64, cached: u64) {
+    let id = store_submit(mut s, queue_id, "deepseek-flash", words(prompt_words), 1024, "")
+    let pulled = store_pull(mut s, "trial-provider", all_models(), 0)
+    assert pulled == id
+    let _ = store_chunk(mut s, id, words(out_tokens), 0)
+    assert store_complete(mut s, id, out_tokens, cached, 0)
+}
+
+test "trial: the shipped cap default is 10,000,000 weighted tokens (Lundin, 2027-01-02)" {
+    // Lundin set the cap at 10M after the original 25M brief: this
+    // pins the shipped default so a stray edit cannot quietly
+    // change the offer. The constant stays configurable
+    // (STANDBY_TRIAL_TOKEN_CAP at boot; s.trial_cap in tests).
+    assert TRIAL_TOKEN_CAP_DEFAULT == 10000000.0
+    let s = Store.new(DEFAULT_RATIO)
+    assert s.trial_cap == 10000000.0
+    assert TRIAL_DAYS == 7
+}
+
+test "trial: cap accounting is weighted, isolated, and suspends at the cap" {
+    let s = Store.new(DEFAULT_RATIO)
+    s.trial_cap = 100.0
+    // a paying queue with one completed job: the isolation baseline
+    let _ = store_add_queue(mut s, "pay", "h-pay")
+    trial_run_job(mut s, "pay", 10, 5, 0)
+    assert s.ledger.len() == 1
+    let pay_served = store_queue_served(s, "pay")
+    assert pay_served > 0.0
+    // the trial queue
+    let ti = trial_provision(mut s, "evt_t1", "sub_t1", "trialq", "trial@example.com", "cus_t1", "7")
+    let tqi = store_queue_index(s, "trialq")
+    assert s.queues[tqi].tier == TIER_FOUNDING // trials bill the founding price
+    // job 1: prompt 40, completion 10, cached claim 20 (eff 20):
+    // weighted = (40 - 20) + 10 + 0.1 x 20 = 32 — cached at 0.1x,
+    // the same metering as paying queues
+    trial_run_job(mut s, "trialq", 40, 10, 20)
+    assert s.trials[ti].used == 32.0
+    assert s.trials[ti].state == TRIAL_ACTIVE
+    // job 2: no cache: weighted = 40 + 10 = 50 -> 82
+    trial_run_job(mut s, "trialq", 40, 10, 0)
+    assert s.trials[ti].used == 82.0
+    // ISOLATION: two trial completions moved nothing paying-side —
+    // no ledger entries, no served, no score burn on either queue
+    assert s.ledger.len() == 1
+    assert store_queue_served(s, "pay") == pay_served
+    assert s.queues[tqi].served == 0.0
+    assert s.queues[tqi].score == SCORE_MAX
+    assert s.queues[tqi].jobs_done == 2 // counts are not money: done is done
+    // job 3 crosses the cap (82 + 50 = 132 >= 100): the trial
+    // suspends and asks for conversion, reason "cap"
+    trial_run_job(mut s, "trialq", 40, 10, 0)
+    assert s.trials[ti].used == 132.0
+    assert s.trials[ti].value > 0.00019 && s.trials[ti].value < 0.00021 // 132 weighted x $1.50/1M
+    assert s.trials[ti].state == TRIAL_SUSPENDED
+    assert s.trials[ti].conv_requested
+    assert s.trials[ti].conv_reason == "cap"
+    assert s.ledger.len() == 1 // the cap-crossing completion billed nobody either
+    // suspended: nothing dispatches, however long the backlog
+    let _ = store_submit(mut s, "trialq", "deepseek-flash", "more work please", 100, "")
+    assert store_pull(mut s, "trial-provider", all_models(), 0) == 0
+    // totals: the marketing line carries the trial, the pool does not
+    let tot = store_trial_totals(s)
+    assert tot.suspended == 1 && tot.active == 0
+    assert tot.used == 132.0
+}
+
+test "trial: scheduler priority — paying work (even maintenance-tier) always beats trial work" {
+    let s = Store.new(DEFAULT_RATIO)
+    let ti = trial_provision(mut s, "evt_t2", "sub_t2", "trialq2", "t2@example.com", "cus_t2", "")
+    let _ = store_add_queue(mut s, "pay2", "h-pay2")
+    // the trial job is submitted FIRST, the paying job after it:
+    // the paying job is still served first — trial is the lowest
+    // priority in the system, not a queue position
+    let tjob = store_submit(mut s, "trialq2", "deepseek-flash", "trial work waits", 100, "")
+    let pjob = store_submit(mut s, "pay2", "deepseek-flash", "paying work first", 100, "")
+    assert store_pull(mut s, "p", all_models(), 0) == pjob
+    let _ = store_chunk(mut s, pjob, "done", 0)
+    assert store_complete(mut s, pjob, 1, 0, 0)
+    // with no paying work waiting, the trial job flows (idle capacity)
+    assert store_pull(mut s, "p", all_models(), 0) == tjob
+    let _ = store_chunk(mut s, tjob, "done", 0)
+    assert store_complete(mut s, tjob, 1, 0, 0)
+    assert s.trials[ti].used > 0.0
+    // maintenance tier: a paying queue whose budget is EXHAUSTED but
+    // whose maintenance bucket covers a small job still outranks a
+    // waiting trial job — trial sits below the maintenance tranche
+    let mi = store_queue_index(s, "pay2")
+    s.queues[mi].served = s.queues[mi].budget // budget tranche spent
+    s.queues[mi].maint_bucket = 1.0 // plenty of maintenance for a tiny job
+    let tjob2 = store_submit(mut s, "trialq2", "deepseek-flash", "trial again", 100, "")
+    let pjob2 = store_submit(mut s, "pay2", "deepseek-flash", "x", 1, "")
+    assert store_pull(mut s, "p", all_models(), 0) == pjob2
+    let _ = store_chunk(mut s, pjob2, "done", 0)
+    assert store_complete(mut s, pjob2, 1, 0, 0)
+    assert store_pull(mut s, "p", all_models(), 0) == tjob2
+}
+
+test "trial: conversion — the first paid invoice turns the queue into a normal paying queue" {
+    let s = Store.new(DEFAULT_RATIO)
+    s.trial_cap = 100.0
+    let ti = trial_provision(mut s, "evt_t3", "sub_t3", "trialq3", "t3@example.com", "cus_t3", "")
+    trial_run_job(mut s, "trialq3", 40, 10, 0) // used 50, under cap
+    assert s.ledger.len() == 0
+    // day-7 path shape: the subscription syncs active, then the
+    // invoice lands paid — either trigger converges here
+    let _ = store_trial_note_sub(mut s, "sub_t3", "active", 1768000000, 1802592000, "cus_t3")
+    let got = store_trial_note_invoice(mut s, "sub_t3", true, 1802592000, "cus_t3")
+    assert got == ti
+    assert s.trials[ti].state == TRIAL_CONVERTED
+    assert s.trials[ti].status == "active"
+    assert s.trials[ti].period_end == 1802592000
+    // from here the queue is paying-class: completions write ledger
+    // entries and move served, and the trial meter stays frozen
+    trial_run_job(mut s, "trialq3", 40, 10, 0)
+    assert s.ledger.len() == 1
+    assert store_queue_served(s, "trialq3") > 0.0
+    assert s.trials[ti].used == 50.0
+    // renewals keep syncing through the same record
+    let _ = store_trial_note_invoice(mut s, "sub_t3", true, 1805184000, "cus_t3")
+    assert s.trials[ti].period_end == 1805184000
+    assert s.trials[ti].state == TRIAL_CONVERTED
+}
+
+test "trial: payment failure at conversion is the past_due grace flow, not a cutoff" {
+    let s = Store.new(DEFAULT_RATIO)
+    let ti = trial_provision(mut s, "evt_t4", "sub_t4", "trialq4", "t4@example.com", "cus_t4", "")
+    let got = store_trial_note_invoice(mut s, "sub_t4", false, 1802592000, "cus_t4")
+    assert got == ti
+    assert s.trials[ti].state == TRIAL_CONVERTED
+    assert s.trials[ti].status == "past_due" // flag only — the existing grace policy
+    // the key still resolves: past_due never cuts service in this build
+    assert store_queue_by_key(s, "h-trialq4") != std.u64.MAX
+    // and a later subscription.deleted is the terminal event
+    let _ = store_trial_note_sub(mut s, "sub_t4", "canceled", 0, 0, "cus_t4")
+    assert s.trials[ti].state == TRIAL_ENDED
+    assert store_queue_by_key(s, "h-trialq4") == std.u64.MAX
+}
+
+test "trial: cancel during trial suspends at once and a later invoice can never convert it" {
+    let s = Store.new(DEFAULT_RATIO)
+    let ti = trial_provision(mut s, "evt_t5", "sub_t5", "trialq5", "t5@example.com", "cus_t5", "")
+    trial_run_job(mut s, "trialq5", 10, 5, 0)
+    assert store_trial_cancel(mut s, ti)
+    assert s.trials[ti].state == TRIAL_ENDED
+    assert s.trials[ti].cancel_requested
+    // the key is revoked immediately — suspension does not wait for
+    // Stripe to confirm anything
+    assert store_queue_by_key(s, "h-trialq5") == std.u64.MAX
+    // a queued job on the ended queue never dispatches
+    let _ = store_submit(mut s, "trialq5", "deepseek-flash", "never served", 100, "")
+    assert store_pull(mut s, "p", all_models(), 0) == 0
+    // the conversion invoice arrives anyway (Stripe raced us): it
+    // is REFUSED — an ended trial does not activate, full stop
+    assert store_trial_note_invoice(mut s, "sub_t5", true, 1802592000, "cus_t5") == std.u64.MAX
+    assert s.trials[ti].state == TRIAL_ENDED
+    assert s.ledger.len() == 0
+    // cancelling twice changes nothing
+    assert !store_trial_cancel(mut s, ti)
+}
+
+test "trial: one per identity — customer, email, or portal user each block a second trial" {
+    let s = Store.new(DEFAULT_RATIO)
+    let _ = trial_provision(mut s, "evt_t6", "sub_t6", "trialq6", "first@example.com", "cus_t6", "7")
+    assert store_trial_identity_used(s, "cus_t6", "other@example.com", "9") // same Stripe customer
+    assert store_trial_identity_used(s, "cus_other", "first@example.com", "9") // same email
+    assert store_trial_identity_used(s, "cus_other", "other@example.com", "7") // same portal user
+    assert !store_trial_identity_used(s, "cus_other", "other@example.com", "9") // a stranger is fine
+    assert !store_trial_identity_used(s, "", "", "") // empty identifiers never match
+    // a second provisioning for the same subscription is refused too
+    let t2 = trial_fixture("evt_t6b", "sub_t6", "trialq6b", "first@example.com", "cus_t6", "7")
+    let budget = store_budget_tier(TIER_FOUNDING, s.ratio)
+    let maint = store_maint_rate_tier(TIER_FOUNDING)
+    assert store_record_trial(mut s, t2, "h-trialq6b", budget, maint) == std.u64.MAX
+    assert s.trials.len() == 1
+}
+
+test "trial: operator-forced conversion suspends free service immediately" {
+    let s = Store.new(DEFAULT_RATIO)
+    let ti = trial_provision(mut s, "evt_t7", "sub_t7", "trialq7", "t7@example.com", "cus_t7", "")
+    let _ = store_submit(mut s, "trialq7", "deepseek-flash", "waiting work", 100, "")
+    assert store_trial_mark_convert(mut s, ti, "manual")
+    assert s.trials[ti].state == TRIAL_SUSPENDED
+    assert s.trials[ti].conv_requested
+    assert s.trials[ti].conv_reason == "manual"
+    // suspended means suspended: the waiting job does not dispatch
+    assert store_pull(mut s, "p", all_models(), 0) == 0
+    // repeat marks change nothing
+    assert !store_trial_mark_convert(mut s, ti, "manual")
+    // and the paid invoice still completes the conversion
+    let _ = store_trial_note_invoice(mut s, "sub_t7", true, 1802592000, "cus_t7")
+    assert s.trials[ti].state == TRIAL_CONVERTED
 }

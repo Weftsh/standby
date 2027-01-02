@@ -4,6 +4,52 @@ namespace standby_gateway
 // All controller constants live here, in one module, per the milestone spec.
 // Defaults are the $250 standard-price values from PHASE0-MODEL.md.
 
+// ---------- free trial (Lundin, 2027-01-02) ----------
+// A trial is a Stripe subscription in `trialing` status on the tier
+// price (founding while the cohort is open) with a 7-day Stripe
+// trial, the payment method collected up front by Stripe Checkout
+// in subscription mode. The gateway provisions a TRIAL queue for it
+// and enforces a weighted-token cap: "If you hit the cap before the
+// 7 days is up your trial ends and subscription starts." The cap is
+// in WEIGHTED tokens — the same metering as paying queues (input
+// uncached + completion + 0.1 x cached, TRD §4.4) — and it is ONE
+// constant, used by the scheduler gate, the completion trigger, the
+// portal display math and the reminders alike. Lundin set the
+// shipped default to 10,000,000 on 2027-01-02; STANDBY_TRIAL_TOKEN_CAP
+// overrides it at boot (main.blood), like the other runtime knobs.
+pub const TRIAL_TOKEN_CAP_DEFAULT: f64 = 10000000.0
+pub const TRIAL_DAYS: u64 = 7
+// Reminder thresholds: one reminder when trial usage crosses this
+// fraction of the cap, one on day 5 of 7 — i.e. when at most this
+// many seconds of the trial remain.
+pub const TRIAL_REMIND_CAP_FRACTION: f64 = 0.8
+pub const TRIAL_REMIND_REMAINING_SECS: u64 = 172800 // 2 days: day 5 of 7
+
+// Trial queue lifecycle states (core.blood Trial.state). A queue
+// with no Trial record is not a trial queue at all; CONVERTED is
+// terminal for the trial itself — the queue lives on as a normal
+// paying queue and the record stays as its subscription of record.
+pub const TRIAL_ACTIVE: u64 = 1 // trialing: serving, at the lowest scheduler priority
+pub const TRIAL_SUSPENDED: u64 = 2 // cap hit: conversion requested, no service until the first invoice lands
+pub const TRIAL_CONVERTED: u64 = 3 // the subscription is billing: a normal paying queue
+pub const TRIAL_ENDED: u64 = 4 // cancelled / deleted before conversion: key revoked, never converts
+
+pub fn trial_state_name(state: u64) -> str {
+    if state == TRIAL_ACTIVE {
+        return "trialing"
+    }
+    if state == TRIAL_SUSPENDED {
+        return "starting"
+    }
+    if state == TRIAL_CONVERTED {
+        return "converted"
+    }
+    if state == TRIAL_ENDED {
+        return "ended"
+    }
+    "none"
+}
+
 // --- solvency controller (TRD §2.5, as amended Dec 31, 2026) ---
 pub const NET_PER_QUEUE: f64 = 242.45 // net revenue per queue after Stripe, $250 price
 
