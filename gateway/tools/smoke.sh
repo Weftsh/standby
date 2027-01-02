@@ -1049,11 +1049,14 @@ BF="$PWD/tools/.canary-behavior-46.json"
 printf '{"cache": "honest", "needle": "honest", "claim": "inflate"}' > "$BF"
 export CANARY_BEHAVIOR_FILE="$BF"
 python3 tools/canary_provider.py "$BASE" 3 canary-flaky >>"$LOG" 2>&1 || fail "flaky provider round 1"
-[ "$(trust_field canary-flaky deepseek-flash eligible)" = "1" ] || fail "flaky provider not eligible after a clean round"
+# submit + serve the three inflated-claim customer jobs IMMEDIATELY:
+# they must land inside the 1s canary interval since round 1
+# closed, or a fresh probe round would interleave the run
 for i in 1 2 3; do
   curl -s -X POST "$BASE/v1/jobs" -H "$KEY46" -H "Content-Type: application/json" -d '{"model": "deepseek-flash", "prompt": "cross check customer job", "max_tokens": 64}' >/dev/null || fail "phase 46 customer submit $i failed"
 done
 python3 tools/canary_provider.py "$BASE" 3 canary-flaky >>"$LOG" 2>&1 || fail "flaky provider customer jobs"
+[ "$(trust_field canary-flaky deepseek-flash eligible)" = "1" ] || fail "flaky provider not eligible after a clean round"
 # now it starts lying about its cache while still claiming full
 # hits on real jobs: the measured probe fails AND the banked claims
 # contradict it — the §4.4 cross-check must add its own penalty

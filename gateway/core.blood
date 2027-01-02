@@ -2169,9 +2169,11 @@ test "canary: a cache liar is hard-failed by measurement and drained from custom
     // as the first — the §13.9 profile
     let ti = canary_run_round(mut s, "prov-liar", "deepseek-flash", 400000000, 390000000, 800, true, 10000000000)
     assert s.trust[ti].last_cache_verdict == VERDICT_HARD
-    // 0.5 -> hard 0.2, then the needle pass lifts it only to 0.3:
-    // still under the serve threshold
-    assert s.trust[ti].score == 0.3
+    // 0.5 -> hard-capped at 0.2, then the needle pass lifts it one
+    // step (~0.3): still under the serve threshold. A range, not an
+    // equality — 0.2 + 0.1 is not the 0.3 literal in f64, and the
+    // test must pin the BEHAVIOR, not a float accident.
+    assert s.trust[ti].score > TRUST_HARD_CAP && s.trust[ti].score < TRUST_SERVE_MIN
     assert !store_trust_eligible(s, "prov-liar", "deepseek-flash")
     // drained: the customer job is NOT leased to the liar...
     assert store_pull(mut s, "prov-liar", models.clone(), 20000000000) == 0
@@ -2215,13 +2217,15 @@ test "canary: cross-check penalizes sustained over-claiming on real jobs" {
     assert s.trust[ti].claim_jobs == 3
     assert s.trust[ti].claim_cached_sum == 12
     // round 2: the measured cache probe now fails as a lie. The
-    // verdict alone would land the score at exactly TRUST_HARD_CAP;
-    // the cross-check penalty takes it BELOW the cap — the pin that
+    // verdict + needle pass alone would leave the score one step
+    // ABOVE the cap (~0.3); the cross-check penalty is exactly what
+    // keeps it AT the cap — together with the flag, the pin that
     // the §4.4 penalty fired, and fired exactly once.
     let ti2 = canary_run_round(mut s, "prov-x", "deepseek-flash", 400000000, 390000000, 800, true, 30000000000)
     assert ti2 == ti
     assert s.trust[ti].last_xcheck_fail
-    assert s.trust[ti].score < TRUST_HARD_CAP
+    assert s.trust[ti].score <= TRUST_HARD_CAP
+    assert s.trust[ti].score < 0.3
     assert s.trust[ti].score > 0.0
     // the window reset at the verdict
     assert s.trust[ti].claim_jobs == 0
@@ -2240,10 +2244,12 @@ test "canary: honest claims under the cross-check threshold cost nothing extra" 
         assert store_complete(mut s, id, 1, 4, 22000000000 + n * 1000000)
     }
     // round 2 cache probe fails as a lie, but with too few claims
-    // banked there is no cross-check penalty: exactly the cap
+    // banked there is no cross-check penalty: hard cap, then the
+    // needle pass lifts it one step ABOVE the cap (~0.3) — the
+    // mirror image of the penalized case above
     let _ = canary_run_round(mut s, "prov-y", "deepseek-flash", 400000000, 390000000, 800, true, 30000000000)
     assert !s.trust[ti].last_xcheck_fail
-    assert s.trust[ti].score == 0.3 // hard 0.2 then needle pass +0.1
+    assert s.trust[ti].score > TRUST_HARD_CAP && s.trust[ti].score < 0.31
 }
 
 test "canary disabled: no gating, no probes, pre-canary behavior" {
