@@ -1128,7 +1128,24 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
         }
         push_str(mut by_queue, "}")
         let by_queue_text = by_queue.to_str() ?? "{}"
-        respond(mut c, "200 OK", "{\"tick\": ${s.gw.tick}, \"queues\": ${s.gw.queues.len()}, \"jobs\": ${s.gw.jobs.len()}, \"ledger_entries\": ${s.gw.ledger.len()}, \"providers\": ${s.gw.providers.len()}, \"deposits\": ${s.gw.deposits.len()}, \"stripe_events\": ${s.gw.stripe_events.len()}, \"worst_cost_fraction\": ${worst}, \"gateway_tokens_total\": ${gateway_total}, \"cached_tokens_total\": ${cached_total}, \"cached_tokens_by_queue\": ${by_queue_text}}")
+        // Trust view (TRD §5): per-(provider, model) canary state —
+        // score, serve eligibility, probe counters, the measured
+        // perf profile (EWMA TTFT + delivered tok/s), and the last
+        // verdicts. Additive: existing fields are untouched.
+        let trust_arr = std.bytes.Bytes.with_capacity(512)
+        push_str(mut trust_arr, "[")
+        for ti in 0..s.gw.trust.len() {
+            if ti > 0 {
+                push_str(mut trust_arr, ", ")
+            }
+            let t = s.gw.trust[ti]
+            let elig: u64 = if store_trust_eligible(s.gw, t.provider_id, t.model) { 1 } else { 0 }
+            let xc: u64 = if t.last_xcheck_fail { 1 } else { 0 }
+            push_str(mut trust_arr, "{\"provider\": \"${json_escape(t.provider_id)}\", \"model\": \"${json_escape(t.model)}\", \"score\": ${t.score}, \"eligible\": ${elig}, \"probes_passed\": ${t.probes_passed}, \"probes_failed\": ${t.probes_failed}, \"ttft_ewma_ns\": ${t.ttft_ewma_ns}, \"delivered_tok_s_ewma\": ${t.toks_ewma}, \"last_verdict\": \"${verdict_name(t.last_verdict)}\", \"last_cache_verdict\": \"${verdict_name(t.last_cache_verdict)}\", \"cross_check_failed\": ${xc}}")
+        }
+        push_str(mut trust_arr, "]")
+        let trust_text = trust_arr.to_str() ?? "[]"
+        respond(mut c, "200 OK", "{\"tick\": ${s.gw.tick}, \"queues\": ${s.gw.queues.len()}, \"jobs\": ${s.gw.jobs.len()}, \"ledger_entries\": ${s.gw.ledger.len()}, \"providers\": ${s.gw.providers.len()}, \"deposits\": ${s.gw.deposits.len()}, \"stripe_events\": ${s.gw.stripe_events.len()}, \"worst_cost_fraction\": ${worst}, \"gateway_tokens_total\": ${gateway_total}, \"cached_tokens_total\": ${cached_total}, \"cached_tokens_by_queue\": ${by_queue_text}, \"trust\": ${trust_text}}")
         return
     }
 
@@ -1264,15 +1281,25 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
     }
     if req.starts_with("POST /internal/pull") {
         let pid = json_str(body, "provider_id")
-        let id = store_pull(mut s.gw, pid, json_models(body), now)
+        // Canary first (TRD §5): a due or in-flight probe for this
+        // provider outranks customer work — verification is what
+        // keeps the provider eligible for customer work at all.
+        let models = json_models(body)
+        let cid = store_canary_pull(mut s.gw, pid, models.clone(), now)
+        let id = if cid > 0 { cid } else { store_pull(mut s.gw, pid, models, now) }
         if id == 0 {
             push_str(mut c.outbox, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             c.phase = 2
             return
         }
-        log_event(mut s, ev_pull_body(id, pid))
         let ji = store_job_index(s.gw, id)
         let j = s.gw.jobs[ji]
+        if j.canary == 0 {
+            // Probe dispatches are runtime-only: never event-logged
+            // (a replayed pull would resurrect a probe as a customer
+            // job on a queue no key can reach).
+            log_event(mut s, ev_pull_body(id, pid))
+        }
         respond(mut c, "200 OK", "{\"job_id\": ${j.id}, \"model\": \"${j.model}\", \"queue\": \"${j.queue_id}\", \"prompt\": \"${json_escape(j.prompt)}\", \"max_tokens\": ${j.max_tokens}}")
         return
     }
@@ -1293,8 +1320,21 @@ fn begin(mut s: Server, mut c: Conn, now: u64) needs { std.sys.Stdio, std.sys.Ra
             // never touches the ledger.
             let cached = json_u64(body, "cached_tokens")
             let ji = store_job_index(s.gw, id)
+            let was_canary = ji != std.u64.MAX && s.gw.jobs[ji].canary > 0
             if store_complete(mut s.gw, id, reported, cached, now) {
-                log_event(mut s, ev_complete_body(s.gw.jobs[ji]))
+                if was_canary {
+                    // A probe finished and its verdict moved the
+                    // (provider, model) trust record: persist the
+                    // record, not a completion (probes write no
+                    // ledger entries — there is nothing to replay
+                    // but the score they produced).
+                    let ti = store_trust_index(s.gw, s.gw.jobs[ji].provider_id, s.gw.jobs[ji].model)
+                    if ti != std.u64.MAX {
+                        log_event(mut s, ev_trust_body(s.gw.trust[ti]))
+                    }
+                } else {
+                    log_event(mut s, ev_complete_body(s.gw.jobs[ji]))
+                }
                 let j = s.gw.jobs[ji]
                 respond(mut c, "200 OK", "{\"ok\": true, \"gateway_tokens\": ${j.got_tokens}, \"value_cents\": ${cents(j.value)}}")
             } else {
@@ -1734,6 +1774,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
     // completion. Runtime-only config, like the lease.
     let result_ttl_secs = env_u64("STANDBY_RESULT_TTL_SECS", DEFAULT_RESULT_TTL_SECS)
     gw.result_ttl_ns = result_ttl_secs * 1000000000
+    // Canary prober (TRD §5): probe cadence per (provider, model).
+    // 0 (the default) disables the prober — no probes are dispatched
+    // and no trust gating applies; behavior is the pre-canary
+    // gateway's, bit for bit. Runtime-only config, like the lease.
+    let canary_secs = env_u64("STANDBY_CANARY_INTERVAL_SECS", 0)
+    gw.canary_interval_ns = canary_secs * 1000000000
     let persist = Persist.new(move loaded.pg, loaded.seq, snap_every)
     std.sys.Stdio.eprintln("standby gateway (Blood, async reactor) listening on 127.0.0.1:${port}")
     if loaded.found {
@@ -1743,6 +1789,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
     }
     if admin_token.len() == 0 {
         std.sys.Stdio.eprintln("admin surface disabled (STANDBY_ADMIN_TOKEN is not set)")
+    }
+    if canary_secs > 0 {
+        std.sys.Stdio.eprintln("canary prober enabled: one probe round per provider+model every ${canary_secs}s; providers under trust ${TRUST_SERVE_MIN} serve canary traffic only")
     }
     if provider_secret.len() > 0 {
         std.sys.Stdio.eprintln("provider routes authenticated (STANDBY_PROVIDER_SECRET is set)")
