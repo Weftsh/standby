@@ -193,6 +193,20 @@ pub fn ev_refund_body(event_id: str, payment_intent: str) -> str {
     "refund\t${esc(event_id)}\t${esc(payment_intent)}"
 }
 
+// A trust event carries one (provider, model) record's DURABLE
+// fields after a probe verdict moved them (TRD §5): score, probe
+// counters, perf EWMAs, last verdicts, cross-check flag. Applying it
+// upserts the record. The round state is runtime-only and never
+// persisted — a replayed store resumes probing from stage 0 with
+// the score intact, which is exactly the recovery semantic the
+// prober wants. Field layout (after the kind): provider, model,
+// score, probes_passed, probes_failed, ttft_ewma_ns, toks_ewma,
+// last_verdict, last_cache_verdict, last_probe_ns, xcheck_fail.
+pub fn ev_trust_body(t: TrustRecord) -> str {
+    let xc: u64 = if t.last_xcheck_fail { 1 } else { 0 }
+    "trust\t${esc(t.provider_id)}\t${esc(t.model)}\t${t.score}\t${t.probes_passed}\t${t.probes_failed}\t${t.ttft_ewma_ns}\t${t.toks_ewma}\t${t.last_verdict}\t${t.last_cache_verdict}\t${t.last_probe_ns}\t${xc}"
+}
+
 // Apply one log line ("<seq>\t<kind>\t...") to the store. Returns the
 // event's seq, or 0 for a malformed/unknown line (skipped, never fatal:
 // a torn final write at crash time must not brick recovery).
@@ -242,6 +256,20 @@ pub fn store_apply_event(mut s: Store, line: str) -> u64 {
         }
     } else if kind == "refund" {
         let _ = store_record_refund(mut s, f_str(f, 2), f_str(f, 3))
+    } else if kind == "trust" {
+        // Upsert the durable fields; the runtime round state of an
+        // existing record is left untouched (a replayed store has
+        // none in flight anyway).
+        let ti = store_trust_touch(mut s, f_str(f, 2), f_str(f, 3))
+        s.trust[ti].score = f_f64(f, 4)
+        s.trust[ti].probes_passed = f_u64(f, 5)
+        s.trust[ti].probes_failed = f_u64(f, 6)
+        s.trust[ti].ttft_ewma_ns = f_f64(f, 7)
+        s.trust[ti].toks_ewma = f_f64(f, 8)
+        s.trust[ti].last_verdict = f_u64(f, 9)
+        s.trust[ti].last_cache_verdict = f_u64(f, 10)
+        s.trust[ti].last_probe_ns = f_u64(f, 11)
+        s.trust[ti].last_xcheck_fail = f_u64(f, 12) == 1
     } else {
         return 0
     }
@@ -281,6 +309,13 @@ pub fn snapshot_text(s: Store, seq: u64) -> str {
     }
     for ji in 0..s.jobs.len() {
         let j = s.jobs[ji]
+        if j.canary > 0 {
+            // Canary probes are runtime-only: they are never
+            // snapshotted. A restart loses an in-flight round (the
+            // trust record's round state is runtime-only too); the
+            // durable score survives on its own "trust" line below.
+            continue
+        }
         out.push_str("job\t${j.id}\t${esc(j.queue_id)}\t${esc(j.model)}\t${j.max_tokens}\t${j.got_tokens}\t${j.reported_tokens}\t${j.value}\t${j.state}\t${j.submit_tick}\t${esc(j.provider_id)}\t${esc(j.idem_key)}\t${j.prompt_hash}\t${j.prompt_tokens}\t${j.cached_tokens}\n")
     }
     for li in 0..s.ledger.len() {
@@ -301,6 +336,11 @@ pub fn snapshot_text(s: Store, seq: u64) -> str {
     }
     for ei in 0..s.stripe_events.len() {
         out.push_str("stripevt\t${esc(s.stripe_events[ei])}\n")
+    }
+    for ti in 0..s.trust.len() {
+        let t = s.trust[ti]
+        let xc: u64 = if t.last_xcheck_fail { 1 } else { 0 }
+        out.push_str("trust\t${esc(t.provider_id)}\t${esc(t.model)}\t${t.score}\t${t.probes_passed}\t${t.probes_failed}\t${t.ttft_ewma_ns}\t${t.toks_ewma}\t${t.last_verdict}\t${t.last_cache_verdict}\t${t.last_probe_ns}\t${xc}\n")
     }
     out.push_str("end\n")
     out.to_str() ?? ""
@@ -403,6 +443,10 @@ pub fn parse_snapshot(text: str) -> LoadedStore {
                 cached_tokens: f_u64(f, 14),
                 lease_until_ns: 0, // leases are runtime-only, never persisted
                 submit_ns: 0, // timing stamps are runtime-only too (portal median wait)
+                canary: 0, // canary probes are runtime-only and never snapshotted
+                canary_expect: "",
+                dispatch_ns: 0,
+                first_chunk_ns: 0,
             })
         } else if kind == "ledger" {
             s.ledger.push(LedgerEntry {
@@ -442,6 +486,31 @@ pub fn parse_snapshot(text: str) -> LoadedStore {
             if !store_stripe_seen(s, eid) {
                 s.stripe_events.push(eid)
             }
+        } else if kind == "trust" {
+            // Durable trust fields only; the round state restarts
+            // empty (runtime-only), so a restored pair resumes
+            // probing from stage 0 with its score intact.
+            s.trust.push(TrustRecord {
+                provider_id: f_str(f, 1),
+                model: f_str(f, 2),
+                score: f_f64(f, 3),
+                probes_passed: f_u64(f, 4),
+                probes_failed: f_u64(f, 5),
+                ttft_ewma_ns: f_f64(f, 6),
+                toks_ewma: f_f64(f, 7),
+                last_verdict: f_u64(f, 8),
+                last_cache_verdict: f_u64(f, 9),
+                last_probe_ns: f_u64(f, 10),
+                last_xcheck_fail: f_u64(f, 11) == 1,
+                stage: 0,
+                probe_job: 0,
+                cache1_ttft_ns: 0,
+                last_round_ns: 0,
+                rounds: 0,
+                claim_cached_sum: 0,
+                claim_prompt_sum: 0,
+                claim_jobs: 0,
+            })
         }
     }
     LoadedStore { store: s, seq: seq, ok: true, found: true, pg: Pg.disconnected(), db_ok: false }
@@ -724,7 +793,7 @@ test "persistence: replay + recovery of an in-flight job fails it and never char
     let lines = Vec.new<str>()
     let h = hash_api_key("sk-standby-alpha")
     lines.push("1\t${ev_queue_body("alpha", h, store_budget(DEFAULT_RATIO), store_maint_rate(), TIER_STANDARD, NET_STANDARD)}")
-    lines.push("2\t${ev_submit_body(Job { id: 1, queue_id: "alpha", model: "deepseek-flash", prompt: "hi", prompt_hash: content_hash("hi"), prompt_tokens: 1, max_tokens: 100, got_tokens: 0, reported_tokens: 0, cached_tokens: 0, value: 0.0, state: JOB_QUEUED, submit_tick: 0, provider_id: "", idem_key: "k1", result: "", result_dropped: false, done_ns: 0, lease_until_ns: 0, submit_ns: 0 })}")
+    lines.push("2\t${ev_submit_body(Job { id: 1, queue_id: "alpha", model: "deepseek-flash", prompt: "hi", prompt_hash: content_hash("hi"), prompt_tokens: 1, max_tokens: 100, got_tokens: 0, reported_tokens: 0, cached_tokens: 0, value: 0.0, state: JOB_QUEUED, submit_tick: 0, provider_id: "", idem_key: "k1", result: "", result_dropped: false, done_ns: 0, lease_until_ns: 0, submit_ns: 0, canary: 0, canary_expect: "", dispatch_ns: 0, first_chunk_ns: 0 })}")
     lines.push("3\t${ev_pull_body(1, "prov-1")}")
     let s = Store.new(DEFAULT_RATIO)
     for li in 0..lines.len() {
@@ -930,4 +999,66 @@ test "stripe: a refund revokes the deposit queue and replays idempotently" {
     assert loaded.ok
     assert loaded.store.deposits[0].refunded
     assert store_queue_by_key(loaded.store, kh) == std.u64.MAX
+}
+
+test "trust: verdict state survives event replay and a snapshot round-trip" {
+    // A (provider, model) pair earns trust through a clean probe
+    // round; the durable fields must reproduce exactly from the
+    // trust event and from a snapshot, while the runtime round
+    // state restarts empty.
+    let s = Store.new(DEFAULT_RATIO)
+    s.canary_interval_ns = 1000000000
+    let ti = store_trust_touch(mut s, "prov-1", "deepseek-flash")
+    s.trust[ti].score = 0.7
+    s.trust[ti].probes_passed = 2
+    s.trust[ti].ttft_ewma_ns = 123456.0
+    s.trust[ti].toks_ewma = 42.5
+    s.trust[ti].last_verdict = VERDICT_PASS
+    s.trust[ti].last_cache_verdict = VERDICT_PASS
+    s.trust[ti].last_probe_ns = 999
+    s.trust[ti].stage = CANARY_NEEDLE // runtime-only: must NOT survive
+    s.trust[ti].claim_jobs = 5 // runtime-only: must NOT survive
+    // event replay
+    let replayed = Store.new(DEFAULT_RATIO)
+    assert store_apply_event(mut replayed, "1\t${ev_trust_body(s.trust[ti])}") == 1
+    assert replayed.trust.len() == 1
+    assert replayed.trust[0].score == 0.7
+    assert replayed.trust[0].probes_passed == 2
+    assert replayed.trust[0].ttft_ewma_ns == 123456.0
+    assert replayed.trust[0].toks_ewma == 42.5
+    assert replayed.trust[0].last_verdict == VERDICT_PASS
+    assert replayed.trust[0].last_cache_verdict == VERDICT_PASS
+    assert replayed.trust[0].stage == 0
+    assert replayed.trust[0].claim_jobs == 0
+    // snapshot round-trip
+    let loaded = parse_snapshot(snapshot_text(s, 7))
+    assert loaded.ok
+    assert loaded.store.trust.len() == 1
+    assert loaded.store.trust[0].score == 0.7
+    assert loaded.store.trust[0].probes_passed == 2
+    assert loaded.store.trust[0].last_probe_ns == 999
+    assert loaded.store.trust[0].stage == 0
+}
+
+test "trust: canary jobs are never snapshotted" {
+    // An in-flight probe round lives only in memory: the snapshot
+    // carries the trust record but not the probe jobs, so a restore
+    // cannot resurrect a half-served probe as a customer job.
+    let s = Store.new(DEFAULT_RATIO)
+    s.canary_interval_ns = 1000000000
+    let models = Vec.new<str>()
+    models.push("deepseek-flash")
+    let j = store_canary_pull(mut s, "prov-1", models, 1000000000)
+    assert j > 0
+    assert s.jobs.len() == 1
+    let text = snapshot_text(s, 1)
+    assert !text.contains("standby-cache-probe")
+    let loaded = parse_snapshot(text)
+    assert loaded.ok
+    assert loaded.store.jobs.len() == 0
+    assert loaded.store.trust.len() == 1
+    assert loaded.store.trust[0].score == TRUST_START
+    // the canary queue itself IS a queue line (window indices are
+    // positional), and it restores with its empty key hash
+    assert store_queue_index(loaded.store, CANARY_QUEUE_ID) != std.u64.MAX
 }
